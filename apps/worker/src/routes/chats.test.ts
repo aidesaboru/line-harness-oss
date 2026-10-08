@@ -1186,11 +1186,18 @@ describe('chat support visibility', () => {
     });
     const { db, calls } = makeChatDb({ rows, friends, visibleFriendIds: [] });
 
-    const res = await setupApp(db, 'staff').request('/api/chats/conversation-group-1/customer-profile', {
+    // Use the detail response exactly as the browser does. A missing version
+    // previously made every first save fail input validation.
+    const app = setupApp(db, 'staff');
+    const detailResponse = await app.request('/api/chats/conversation-group-1');
+    expect(detailResponse.status).toBe(200);
+    const detail = await detailResponse.json() as { data: { updatedAt: string } };
+    expect(detail.data.updatedAt).toBe('2026-08-05T08:00:00.000');
+    const res = await app.request('/api/chats/conversation-group-1/customer-profile', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        expectedUpdatedAt: '2026-08-05T08:00:00.000',
+        expectedUpdatedAt: detail.data.updatedAt,
         customerMetadata: {
           customerNumber: '2449',
           companyName: '河原通信',

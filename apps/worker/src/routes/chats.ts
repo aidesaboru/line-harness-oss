@@ -2430,6 +2430,7 @@ chats.get('/api/chats/:id', async (c) => {
           confirmedMessageAt: null,
           confirmedAt: null,
           createdAt: lineConversation.created_at,
+          updatedAt: lineConversation.updated_at,
           hasMoreMessages,
           nextMessagesBefore: hasMoreMessages && oldestMessage
             ? { createdAt: oldestMessage.created_at, id: oldestMessage.id }

@@ -14,6 +14,7 @@ import {
   prepareSalesCustomerSemanticSource,
   resolveAutomatedSalesStatus,
   SALES_CUSTOMER_SITUATION_LATEST_MESSAGES,
+  SALES_CUSTOMER_SITUATION_MAX_GENERATION_ATTEMPTS,
   SALES_CUSTOMER_SITUATION_METHOD,
   SALES_CUSTOMER_SITUATION_MODEL,
   SALES_CUSTOMER_SITUATION_PROMPT_VERSION,
@@ -642,12 +643,12 @@ const NO_SITUATION_AI_SPEND: SituationAiSpend = {
   estimated: { promptTokens: 0, completionTokens: 0 },
 };
 
-// A timed-out call keeps running on Workers AI and is billed, so it counts as
-// one unmetered attempt.
+// Promise.race does not cancel the generator: a timed-out call keeps running
+// (including its retry) and is billed, so charge every possible attempt.
 const TIMED_OUT_SITUATION_METER: SalesCustomerSituationMeter = {
   usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-  attempts: 1,
-  unmeteredAttempts: 1,
+  attempts: SALES_CUSTOMER_SITUATION_MAX_GENERATION_ATTEMPTS,
+  unmeteredAttempts: SALES_CUSTOMER_SITUATION_MAX_GENERATION_ATTEMPTS,
 };
 
 function addSituationAiSpend(

@@ -816,7 +816,8 @@ async function generateQueuedSalesCustomerSituation(
     const failures = result.failures && typeof result.failures === 'object' && !Array.isArray(result.failures)
       ? result.failures as Record<string, unknown>
       : {};
-    const failureKind = Number(failures.budgetExceeded ?? 0) > 0
+    // Defer without spending an attempt only when the budget was the sole cause.
+    const failureKind = Number(failures.budgetExceeded ?? 0) === result.failed
       ? SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED
       : Number(failures.aiUnavailable ?? 0) > 0
         ? 'ai_unavailable'

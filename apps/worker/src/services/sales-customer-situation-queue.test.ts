@@ -193,6 +193,27 @@ describe('sales customer situation queue', () => {
     expect(harness.calls[0].sql).toContain('AND datetime(queued_at) <= datetime(?)');
   });
 
+  test('retries quickly twice, then once a day, so a short outage still recovers', async () => {
+    const delays: string[] = [];
+    for (const attempts of [0, 1, 2, 3]) {
+      const harness = queueDb([dueRow({ attempts })]);
+      await processSalesCustomerSituationQueue(harness.db, {
+        now,
+        processSubject: async () => {
+          throw new SalesCustomerSituationQueueProcessError('ai_unavailable');
+        },
+      });
+      delays.push(harness.rows[0].availableAt);
+    }
+
+    expect(delays).toEqual([
+      '2026-09-11T09:05:00.000+09:00',
+      '2026-09-11T09:10:00.000+09:00',
+      '2026-09-12T09:00:00.000+09:00',
+      '2026-09-12T09:00:00.000+09:00',
+    ]);
+  });
+
   test('parks a subject after the final failed attempt instead of retrying it forever', async () => {
     const harness = queueDb([dueRow({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS - 1 })]);
     const failing = async () => {

@@ -44,7 +44,10 @@ const LEASE_MINUTES = 10;
  * message re-arms it (the enqueue triggers reset `attempts` to 0). Without the
  * cap, an input the model can never answer was re-sent to Workers AI every hour.
  */
-export const SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS = 3;
+export const SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS = 5;
+/** The first failures retry within minutes; later ones wait a day so a short outage still recovers. */
+const QUICK_RETRY_DELAYS_MINUTES = [5, 10] as const;
+const SLOW_RETRY_DELAY_MINUTES = 24 * 60;
 /**
  * Quiet period after the latest message (the enqueue triggers move
  * `queued_at` forward on every message), so a back-and-forth exchange is
@@ -65,8 +68,7 @@ function errorKind(error: unknown): string {
 }
 
 function retryAt(now: Date, previousAttempts: number): string {
-  const nextAttempt = Math.max(1, previousAttempts + 1);
-  const delayMinutes = Math.min(60, 5 * (2 ** Math.min(nextAttempt - 1, 4)));
+  const delayMinutes = QUICK_RETRY_DELAYS_MINUTES[Math.max(0, previousAttempts)] ?? SLOW_RETRY_DELAY_MINUTES;
   return toJstString(new Date(now.getTime() + delayMinutes * 60_000));
 }
 

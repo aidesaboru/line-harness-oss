@@ -19,6 +19,7 @@ export type SalesCustomerSituationQueueResult = {
   claimed: number;
   completed: number;
   retried: number;
+  parked: number;
   superseded: number;
 };
 
@@ -32,6 +33,12 @@ export class SalesCustomerSituationQueueProcessError extends Error {
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 10;
 const LEASE_MINUTES = 10;
+/**
+ * After this many consecutive failures a subject stops retrying until a new
+ * message re-arms it (the enqueue triggers reset `attempts` to 0). Without the
+ * cap, an input the model can never answer was re-sent to Workers AI every hour.
+ */
+export const SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS = 3;
 
 function errorKind(error: unknown): string {
   const raw = error instanceof SalesCustomerSituationQueueProcessError
@@ -77,16 +84,18 @@ export async function processSalesCustomerSituationQueue(
          claimed_at IS NULL
          OR datetime(claimed_at) <= datetime(?, '-${LEASE_MINUTES} minutes')
        )
+       AND attempts < ?
      ORDER BY datetime(available_at) ASC, queued_at ASC,
               subject_kind ASC, subject_id ASC
      LIMIT ?`,
-  ).bind(nowIso, nowIso, limit).all<QueueRow>();
+  ).bind(nowIso, nowIso, SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, limit).all<QueueRow>();
 
   const result: SalesCustomerSituationQueueResult = {
     scanned: rows.results.length,
     claimed: 0,
     completed: 0,
     retried: 0,
+    parked: 0,
     superseded: 0,
   };
 
@@ -141,8 +150,9 @@ export async function processSalesCustomerSituationQueue(
         row.queued_at,
         claimToken,
       ).run();
-      if (changed(released)) result.retried += 1;
-      else result.superseded += 1;
+      if (!changed(released)) result.superseded += 1;
+      else if (row.attempts + 1 >= SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS) result.parked += 1;
+      else result.retried += 1;
     }
   }
 

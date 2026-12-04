@@ -5,6 +5,7 @@ import {
   prepareSalesCustomerSemanticSource,
   redactSalesCustomerSemanticText,
   resolveAutomatedSalesStatus,
+  SALES_CUSTOMER_SITUATION_MAX_MESSAGES,
   SALES_CUSTOMER_SITUATION_MODEL,
   SalesCustomerSemanticSummaryError,
 } from './sales-customer-semantic-summary.js';
@@ -57,6 +58,18 @@ describe('sales customer situation timeline', () => {
     expect(source.messages.map((message) => message.createdAt)).toEqual(
       [...source.messages].map((message) => message.createdAt).sort(),
     );
+  });
+
+  test('never selects more messages than the timeline table accepts, even for short messages', () => {
+    const source = prepareSalesCustomerSemanticSource(Array.from({ length: 300 }, (_, index) => ({
+      direction: index % 2 === 0 ? 'incoming' as const : 'outgoing' as const,
+      createdAt: `2026-${String(Math.floor(index / 28) + 1).padStart(2, '0')}-${String((index % 28) + 1).padStart(2, '0')}T10:00:00+09:00`,
+      content: index % 3 === 0 ? `返金の件 ${index}` : `了解です ${index}`,
+    })));
+
+    expect(source.messageCount).toBeLessThanOrEqual(SALES_CUSTOMER_SITUATION_MAX_MESSAGES);
+    expect(source.transcript).toContain('返金の件 0');
+    expect(source.transcript).toContain('了解です 299');
   });
 
   test('keeps an old explicit exit signal even when more than 120 newer neutral messages exist', () => {

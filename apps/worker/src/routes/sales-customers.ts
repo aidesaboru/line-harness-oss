@@ -6,7 +6,7 @@ import {
   generateSalesCustomerSituation,
   prepareSalesCustomerSemanticSource,
   resolveAutomatedSalesStatus,
-  SALES_CUSTOMER_SITUATION_MAX_MESSAGES,
+  SALES_CUSTOMER_SITUATION_LATEST_MESSAGES,
   SALES_CUSTOMER_SITUATION_METHOD,
   SALES_CUSTOMER_SITUATION_MODEL,
   SALES_CUSTOMER_SITUATION_PROMPT_VERSION,
@@ -516,7 +516,7 @@ async function loadSemanticMessages(
           OR content LIKE '%復帰%'
           OR content LIKE '%再契約%'
        ORDER BY subject_id ASC, created_at ASC, message_id ASC`,
-    ).bind(...ids, 120).all<SalesCustomerSemanticMessageRow>();
+    ).bind(...ids, SALES_CUSTOMER_SITUATION_LATEST_MESSAGES).all<SalesCustomerSemanticMessageRow>();
     for (const row of result.results) {
       const key = subjectMapKey(kind, row.subject_id);
       const values = bySubject.get(key) ?? [];

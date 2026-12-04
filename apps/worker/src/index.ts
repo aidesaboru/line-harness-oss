@@ -990,10 +990,11 @@ async function scheduled(
       limit: 5,
       processSubject: (subject) => generateQueuedSalesCustomerSituation(subject, env, ctx),
     });
-    if (result.scanned + result.retried + result.superseded > 0) {
+    if (result.scanned + result.retried + result.parked + result.superseded > 0) {
       console.log(
         `[sales-situation-queue] scanned=${result.scanned} claimed=${result.claimed} `
-        + `completed=${result.completed} retried=${result.retried} superseded=${result.superseded}`,
+        + `completed=${result.completed} retried=${result.retried} parked=${result.parked} `
+        + `superseded=${result.superseded}`,
       );
     }
   } catch (e) {

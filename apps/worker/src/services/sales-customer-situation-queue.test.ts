@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
   processSalesCustomerSituationQueue,
+  SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS,
   SalesCustomerSituationQueueProcessError,
 } from './sales-customer-situation-queue.js';
 
@@ -33,9 +34,10 @@ function queueDb(initial: QueueState[]) {
           return statement;
         },
         async all<T>() {
-          const limit = Number(binds[2]);
+          const maxAttempts = Number(binds.at(-2));
+          const limit = Number(binds.at(-1));
           return {
-            results: rows.slice(0, limit).map((row) => ({
+            results: rows.filter((row) => row.attempts < maxAttempts).slice(0, limit).map((row) => ({
               subject_kind: row.subjectKind,
               subject_id: row.subjectId,
               line_account_id: row.lineAccountId,
@@ -119,7 +121,7 @@ describe('sales customer situation queue', () => {
       processSubject,
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 1, retried: 0, superseded: 0 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 1, retried: 0, parked: 0, superseded: 0 });
     expect(processSubject).toHaveBeenCalledWith({
       subjectKind: 'friend',
       subjectId: 'friend-1',
@@ -130,7 +132,7 @@ describe('sales customer situation queue', () => {
   });
 
   test('releases failures with a bounded kind and exponential retry time', async () => {
-    const harness = queueDb([dueRow({ attempts: 2 })]);
+    const harness = queueDb([dueRow({ attempts: 1 })]);
 
     const result = await processSalesCustomerSituationQueue(harness.db, {
       now,
@@ -139,14 +141,46 @@ describe('sales customer situation queue', () => {
       },
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 1, superseded: 0 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 1, parked: 0, superseded: 0 });
     expect(harness.rows[0]).toMatchObject({
-      attempts: 3,
+      attempts: 2,
       lastErrorKind: 'ai_unavailable',
-      availableAt: '2026-09-11T09:20:00.000+09:00',
+      availableAt: '2026-09-11T09:10:00.000+09:00',
       claimToken: null,
       claimedAt: null,
     });
+  });
+
+  test('parks a subject after the final failed attempt instead of retrying it forever', async () => {
+    const harness = queueDb([dueRow({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS - 1 })]);
+    const failing = async () => {
+      throw new SalesCustomerSituationQueueProcessError('ai_unavailable');
+    };
+
+    const first = await processSalesCustomerSituationQueue(harness.db, { now, processSubject: failing });
+    const processSubject = vi.fn(failing);
+    const later = await processSalesCustomerSituationQueue(harness.db, {
+      now: new Date(now.getTime() + 24 * 60 * 60_000),
+      processSubject,
+    });
+
+    expect(first).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 1, superseded: 0 });
+    expect(harness.rows[0]).toMatchObject({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, lastErrorKind: 'ai_unavailable' });
+    expect(later.scanned).toBe(0);
+    expect(processSubject).not.toHaveBeenCalled();
+    expect(harness.calls[0].sql).toContain('AND attempts < ?');
+    expect(harness.calls[0].binds).toContain(SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS);
+  });
+
+  test('retries a parked subject again once a new message resets its attempts', async () => {
+    const harness = queueDb([dueRow({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, lastErrorKind: 'ai_unavailable' })]);
+    harness.rows[0].attempts = 0;
+    const processSubject = vi.fn().mockResolvedValue(undefined);
+
+    const result = await processSalesCustomerSituationQueue(harness.db, { now, processSubject });
+
+    expect(result.completed).toBe(1);
+    expect(processSubject).toHaveBeenCalledTimes(1);
   });
 
   test('preserves a newer message that arrives while the leased item is processing', async () => {
@@ -162,7 +196,7 @@ describe('sales customer situation queue', () => {
       },
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, superseded: 1 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 0, superseded: 1 });
     expect(harness.rows).toHaveLength(1);
     expect(harness.rows[0].queuedAt).toBe('2026-09-11T09:00:01.000+09:00');
   });

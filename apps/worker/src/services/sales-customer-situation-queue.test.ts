@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
   processSalesCustomerSituationQueue,
+  SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED,
   SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES,
   SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS,
   SalesCustomerSituationQueueProcessError,
@@ -91,6 +92,20 @@ function queueDb(initial: QueueState[]) {
             row.claimedAt = null;
             return d1Result(1);
           }
+          if (sql.startsWith('UPDATE sales_customer_situation_queue\n           SET last_error_kind')) {
+            const [kind, subjectKind, subjectId, queuedAt, claimToken] = binds;
+            const row = rows.find((candidate) => (
+              candidate.subjectKind === subjectKind
+              && candidate.subjectId === subjectId
+              && candidate.queuedAt === queuedAt
+              && candidate.claimToken === claimToken
+            ));
+            if (!row) return d1Result(0);
+            row.lastErrorKind = String(kind);
+            row.claimToken = null;
+            row.claimedAt = null;
+            return d1Result(1);
+          }
           return d1Result(0);
         },
       };
@@ -124,7 +139,7 @@ describe('sales customer situation queue', () => {
       processSubject,
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 1, retried: 0, parked: 0, superseded: 0 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 1, retried: 0, parked: 0, deferred: 0, superseded: 0, budgetBlocked: false });
     expect(processSubject).toHaveBeenCalledWith({
       subjectKind: 'friend',
       subjectId: 'friend-1',
@@ -144,7 +159,7 @@ describe('sales customer situation queue', () => {
       },
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 1, parked: 0, superseded: 0 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 1, parked: 0, deferred: 0, superseded: 0, budgetBlocked: false });
     expect(harness.rows[0]).toMatchObject({
       attempts: 2,
       lastErrorKind: 'ai_unavailable',
@@ -191,7 +206,7 @@ describe('sales customer situation queue', () => {
       processSubject,
     });
 
-    expect(first).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 1, superseded: 0 });
+    expect(first).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 1, deferred: 0, superseded: 0, budgetBlocked: false });
     expect(harness.rows[0]).toMatchObject({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, lastErrorKind: 'ai_unavailable' });
     expect(later.scanned).toBe(0);
     expect(processSubject).not.toHaveBeenCalled();
@@ -210,6 +225,50 @@ describe('sales customer situation queue', () => {
     expect(processSubject).toHaveBeenCalledTimes(1);
   });
 
+  test('leaves every due subject queued without claiming it when the budget gate is closed', async () => {
+    const harness = queueDb([dueRow(), dueRow({ subjectId: 'friend-2' })]);
+    const budgetGate = vi.fn().mockResolvedValue(false);
+    const processSubject = vi.fn();
+
+    const result = await processSalesCustomerSituationQueue(harness.db, { now, budgetGate, processSubject });
+
+    expect(result).toEqual({
+      scanned: 2, claimed: 0, completed: 0, retried: 0, parked: 0, deferred: 0, superseded: 0, budgetBlocked: true,
+    });
+    expect(budgetGate).toHaveBeenCalledTimes(1);
+    expect(processSubject).not.toHaveBeenCalled();
+    expect(harness.rows.every((row) => row.claimToken === null && row.attempts === 0)).toBe(true);
+  });
+
+  test('skips the budget check when nothing is due', async () => {
+    const budgetGate = vi.fn().mockResolvedValue(true);
+
+    const result = await processSalesCustomerSituationQueue(queueDb([]).db, { now, budgetGate, processSubject: vi.fn() });
+
+    expect(result.scanned).toBe(0);
+    expect(budgetGate).not.toHaveBeenCalled();
+  });
+
+  test('defers a subject that hit the budget mid-run without spending one of its attempts', async () => {
+    const harness = queueDb([dueRow({ attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS - 1 })]);
+
+    const result = await processSalesCustomerSituationQueue(harness.db, {
+      now,
+      budgetGate: async () => true,
+      processSubject: async () => {
+        throw new SalesCustomerSituationQueueProcessError(SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED);
+      },
+    });
+
+    expect(result).toMatchObject({ claimed: 1, deferred: 1, retried: 0, parked: 0 });
+    expect(harness.rows[0]).toMatchObject({
+      attempts: SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS - 1,
+      lastErrorKind: SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED,
+      availableAt: '2026-09-11T08:41:00.000+09:00',
+      claimToken: null,
+    });
+  });
+
   test('preserves a newer message that arrives while the leased item is processing', async () => {
     const harness = queueDb([dueRow()]);
 
@@ -223,7 +282,7 @@ describe('sales customer situation queue', () => {
       },
     });
 
-    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 0, superseded: 1 });
+    expect(result).toEqual({ scanned: 1, claimed: 1, completed: 0, retried: 0, parked: 0, deferred: 0, superseded: 1, budgetBlocked: false });
     expect(harness.rows).toHaveLength(1);
     expect(harness.rows[0].queuedAt).toBe('2026-09-11T09:00:01.000+09:00');
   });

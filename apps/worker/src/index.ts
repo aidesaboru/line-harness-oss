@@ -96,7 +96,14 @@ import {
 import { processDueScheduledChatMessages } from './services/scheduled-chat-messages.js';
 import { monitorInternalChatHealth } from './services/internal-chat-health.js';
 import {
+  alertAiBudgetExceededOnce,
+  parseAiBudgetLimits,
+  readAiBudgetStatus,
+} from './services/ai-usage-budget.js';
+import { postSlackMessage } from './lib/slack-message.js';
+import {
   processSalesCustomerSituationQueue,
+  SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED,
   SalesCustomerSituationQueueProcessError,
   type SalesCustomerSituationQueueSubject,
 } from './services/sales-customer-situation-queue.js';
@@ -161,6 +168,10 @@ export type Env = {
     SUPPORT_KNOWLEDGE_SLACK_CHANNEL_ID?: string;
     SUPPORT_TICKET_SLACK_CHANNEL_ID?: string;
     SUPPORT_TICKET_SLACK_MENTION_MAP?: string;
+    // Workers AI budget guard (neurons per JST day / month). Unset uses the
+    // defaults in services/ai-usage-budget.ts; "0" stops budgeted AI work.
+    AI_DAILY_NEURON_LIMIT?: string;
+    AI_MONTHLY_NEURON_LIMIT?: string;
   };
   Variables: {
     staff: {
@@ -802,14 +813,42 @@ async function generateQueuedSalesCustomerSituation(
   }
   const result = data as Record<string, unknown>;
   if (typeof result.failed !== 'number' || result.failed > 0) {
-    const failures = result.failures;
-    const aiUnavailable = failures && typeof failures === 'object' && !Array.isArray(failures)
-      ? Number((failures as Record<string, unknown>).aiUnavailable ?? 0)
-      : 0;
-    throw new SalesCustomerSituationQueueProcessError(
-      aiUnavailable > 0 ? 'ai_unavailable' : 'generation_failed',
-    );
+    const failures = result.failures && typeof result.failures === 'object' && !Array.isArray(result.failures)
+      ? result.failures as Record<string, unknown>
+      : {};
+    const failureKind = Number(failures.budgetExceeded ?? 0) > 0
+      ? SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED
+      : Number(failures.aiUnavailable ?? 0) > 0
+        ? 'ai_unavailable'
+        : 'generation_failed';
+    throw new SalesCustomerSituationQueueProcessError(failureKind);
   }
+}
+
+/**
+ * Lets queued (non-urgent) AI work run only while today's and this month's
+ * Workers AI usage are under budget. Over budget, Slack is told once per period.
+ */
+async function isAiBudgetAvailable(env: Env['Bindings'], now: Date): Promise<boolean> {
+  const status = await readAiBudgetStatus(env.DB, parseAiBudgetLimits(env), now);
+  if (!status.exceeded) return true;
+  const token = env.SLACK_BOT_TOKEN?.trim();
+  const channelId = env.SUPPORT_TICKET_SLACK_CHANNEL_ID?.trim();
+  const send = async (text: string) => {
+    console.warn(JSON.stringify({
+      event: 'ai_budget_exceeded',
+      period: status.exceeded,
+      dailyNeurons: status.dailyNeurons,
+      monthlyNeurons: status.monthlyNeurons,
+    }));
+    if (token && channelId) await postSlackMessage(token, channelId, text);
+  };
+  try {
+    await alertAiBudgetExceededOnce(env.DB, status, send, now);
+  } catch (e) {
+    console.error(`ai-budget-alert error: ${scheduledErrorKind(e)}`);
+  }
+  return false;
 }
 
 // Scheduled handler for cron triggers — runs for all active LINE accounts
@@ -985,16 +1024,18 @@ async function scheduled(
   // active in capture-only mode. Run them after operator notifications and
   // scheduled manual sends so AI latency cannot delay higher-priority jobs.
   try {
+    const now = new Date();
     const result = await processSalesCustomerSituationQueue(env.DB, {
-      now: new Date(),
+      now,
       limit: 5,
+      budgetGate: () => isAiBudgetAvailable(env, now),
       processSubject: (subject) => generateQueuedSalesCustomerSituation(subject, env, ctx),
     });
-    if (result.scanned + result.retried + result.parked + result.superseded > 0) {
+    if (result.scanned > 0) {
       console.log(
         `[sales-situation-queue] scanned=${result.scanned} claimed=${result.claimed} `
         + `completed=${result.completed} retried=${result.retried} parked=${result.parked} `
-        + `superseded=${result.superseded}`,
+        + `deferred=${result.deferred} superseded=${result.superseded} budget_blocked=${result.budgetBlocked}`,
       );
     }
   } catch (e) {

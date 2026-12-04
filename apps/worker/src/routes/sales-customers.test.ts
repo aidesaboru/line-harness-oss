@@ -394,8 +394,9 @@ describe('sales customer read APIs', () => {
   })
 })
 
-function situationBatchDb() {
+function situationBatchDb(usedNeuronsToday = 0) {
   const batches: Array<Array<{ sql: string; binds: unknown[] }>> = []
+  const usageWrites: unknown[][] = []
   type Statement = D1PreparedStatement & { __sql: string; __binds: unknown[] }
   const db = {
     prepare(sql: string) {
@@ -440,7 +441,17 @@ function situationBatchDb() {
           }
           return { results: [] } as { results: T[] }
         },
+        async run() {
+          if (sql.startsWith('INSERT INTO ai_usage_daily')) {
+            usageWrites.push(statement.__binds)
+            return { success: true, meta: { changes: 1 } }
+          }
+          throw new Error(`unexpected run(): ${sql}`)
+        },
         async first<T>() {
+          if (sql.includes('FROM ai_usage_daily')) {
+            return { daily_neurons: usedNeuronsToday, monthly_neurons: usedNeuronsToday } as T
+          }
           if (sql.includes('COUNT(*) AS count')) {
             if (sql.includes('subject_kind = ?')) {
               const subjectKind = statement.__binds.at(-2)
@@ -466,7 +477,7 @@ function situationBatchDb() {
       return []
     },
   } as unknown as D1Database
-  return { db, batches }
+  return { db, batches, usageWrites }
 }
 
 function situationAi() {
@@ -565,6 +576,10 @@ describe('sales customer situation generation', () => {
       },
     })
     expect(harness.batches).toHaveLength(1)
+    expect(harness.usageWrites).toHaveLength(1)
+    expect(harness.usageWrites[0].slice(1, 9)).toEqual([
+      'sales_customer_situation', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', 2, 0, 200, 100, 0, 0,
+    ])
     expect(harness.batches[0]).toHaveLength(6)
     const sql = harness.batches[0].map((statement) => statement.sql).join('\n')
     expect(sql).toContain('sales_customer_situation_timelines')
@@ -630,6 +645,45 @@ describe('sales customer situation generation', () => {
     })
     expect(incomplete.status).toBe(400)
     expect(await incomplete.json()).toMatchObject({ error: 'exact_subject_requires_kind_and_id' })
+  })
+
+  test('skips AI generation and writes nothing once the daily AI budget is used up', async () => {
+    const harness = situationBatchDb(50_000)
+    const model = situationAi()
+    const response = await setupApp(harness.db, {}, model.ai).request('/api/sales-customers/situations/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body(false, 'generate_sales_customer_situations'),
+    })
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      data: { written: 0, aiGenerated: 0, failed: 2, failures: { budgetExceeded: 2, aiUnavailable: 0 } },
+    })
+    expect(model.run).not.toHaveBeenCalled()
+    expect(harness.batches).toHaveLength(0)
+    expect(harness.usageWrites).toHaveLength(0)
+  })
+
+  test('charges failed AI calls to the budget with a conservative estimate', async () => {
+    const harness = situationBatchDb()
+    const run = vi.fn().mockRejectedValue(new Error("5025: JSON Mode couldn't be met"))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const response = await setupApp(harness.db, {}, { run } as unknown as Ai).request('/api/sales-customers/situations/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body(false, 'generate_sales_customer_situations'),
+    })
+    warn.mockRestore()
+
+    expect(await response.json()).toMatchObject({ data: { failed: 2, failures: { aiUnavailable: 2 } } })
+    expect(run).toHaveBeenCalledTimes(4)
+    expect(harness.usageWrites).toHaveLength(1)
+    const [, , , requests, unmetered, promptTokens, completionTokens, estimatedPrompt, estimatedCompletion, neurons] = harness.usageWrites[0]
+    expect([requests, unmetered, promptTokens, completionTokens]).toEqual([4, 4, 0, 0])
+    expect(estimatedPrompt).toBeGreaterThan(0)
+    expect(estimatedCompletion).toBe(4 * 1400)
+    expect(neurons).toBeGreaterThan(0)
   })
 
   test('rejects sales-only and secondary accounts', async () => {

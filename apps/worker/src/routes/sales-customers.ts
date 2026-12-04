@@ -2,7 +2,14 @@ import { Hono, type Context } from 'hono';
 import { jstNow } from '@line-crm/db';
 import type { Env } from '../index.js';
 import {
+  parseAiBudgetLimits,
+  readAiBudgetStatus,
+  recordAiUsage,
+  type AiTokenUsage,
+} from '../services/ai-usage-budget.js';
+import {
   buildNoEligibleTextSituation,
+  estimateUnmeteredSituationUsage,
   generateSalesCustomerSituation,
   prepareSalesCustomerSemanticSource,
   resolveAutomatedSalesStatus,
@@ -11,11 +18,12 @@ import {
   SALES_CUSTOMER_SITUATION_MODEL,
   SALES_CUSTOMER_SITUATION_PROMPT_VERSION,
   SalesCustomerSemanticSummaryError,
-  type GeneratedSalesCustomerSituation,
   type PreparedSalesCustomerSemanticSource,
   type SalesCustomerSemanticMessage,
   type SalesCustomerSemanticSummaryUsage,
+  type SalesCustomerSituationContent,
   type SalesCustomerSituationEvent,
+  type SalesCustomerSituationMeter,
 } from '../services/sales-customer-semantic-summary.js';
 
 const salesCustomers = new Hono<Env>();
@@ -620,6 +628,48 @@ function prepareSemanticSource(
   return prepareSalesCustomerSemanticSource(sourceMessages, semanticSensitiveTerms(row, messages));
 }
 
+type SituationAiSpend = {
+  requests: number;
+  unmeteredRequests: number;
+  metered: AiTokenUsage;
+  estimated: AiTokenUsage;
+};
+
+const NO_SITUATION_AI_SPEND: SituationAiSpend = {
+  requests: 0,
+  unmeteredRequests: 0,
+  metered: { promptTokens: 0, completionTokens: 0 },
+  estimated: { promptTokens: 0, completionTokens: 0 },
+};
+
+// A timed-out call keeps running on Workers AI and is billed, so it counts as
+// one unmetered attempt.
+const TIMED_OUT_SITUATION_METER: SalesCustomerSituationMeter = {
+  usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+  attempts: 1,
+  unmeteredAttempts: 1,
+};
+
+function addSituationAiSpend(
+  total: SituationAiSpend,
+  source: PreparedSalesCustomerSemanticSource,
+  meter: SalesCustomerSituationMeter,
+): SituationAiSpend {
+  const estimated = estimateUnmeteredSituationUsage(source, meter.unmeteredAttempts);
+  return {
+    requests: total.requests + meter.attempts,
+    unmeteredRequests: total.unmeteredRequests + meter.unmeteredAttempts,
+    metered: {
+      promptTokens: total.metered.promptTokens + meter.usage.promptTokens,
+      completionTokens: total.metered.completionTokens + meter.usage.completionTokens,
+    },
+    estimated: {
+      promptTokens: total.estimated.promptTokens + estimated.promptTokens,
+      completionTokens: total.estimated.completionTokens + estimated.completionTokens,
+    },
+  };
+}
+
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -876,18 +926,23 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
       completionTokens: 0,
       totalTokens: 0,
     };
-    const failures = { aiUnavailable: 0, invalidAiResponse: 0, writeFailed: 0 };
+    const failures = { aiUnavailable: 0, invalidAiResponse: 0, writeFailed: 0, budgetExceeded: 0 };
     const statusChanges = { created: 0, updated: 0, unchanged: 0, protected: 0, unreviewed: 0 };
     let statusRowsTouched = 0;
     if (!dryRun.value && changedItems.length > 0) {
       type GeneratedItem = (typeof changedItems)[number] & {
-        situation: Omit<GeneratedSalesCustomerSituation, 'usage' | 'attempts'>;
+        situation: SalesCustomerSituationContent;
         aiGenerated: boolean;
         attempts: number;
         usage: SalesCustomerSemanticSummaryUsage;
       };
       const generated: GeneratedItem[] = [];
       const generatedAt = jstNow();
+      const meteredAt = new Date();
+      const budget = changedItems.some((item) => item.source.messageCount > 0)
+        ? await readAiBudgetStatus(c.env.DB, parseAiBudgetLimits(c.env), meteredAt)
+        : null;
+      let aiSpend = NO_SITUATION_AI_SPEND;
       let nextIndex = 0;
       const workers = Array.from(
         { length: Math.min(3, changedItems.length) },
@@ -907,6 +962,10 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
               });
               continue;
             }
+            if (budget?.exceeded) {
+              failures.budgetExceeded += 1;
+              continue;
+            }
             let timeoutId: ReturnType<typeof setTimeout> | undefined;
             try {
               const result = await Promise.race([
@@ -915,6 +974,7 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
                   timeoutId = setTimeout(() => reject(new Error('sales_customer_ai_timeout')), SALES_CUSTOMER_AI_TIMEOUT_MS);
                 }),
               ]);
+              aiSpend = addSituationAiSpend(aiSpend, item.source, result);
               generated.push({
                 ...item,
                 situation: {
@@ -928,9 +988,10 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
                 usage: result.usage,
               });
             } catch (err) {
-              const kind = err instanceof SalesCustomerSemanticSummaryError
-                ? err.kind
-                : 'ai_unavailable';
+              const isSummaryError = err instanceof SalesCustomerSemanticSummaryError;
+              if (!isSummaryError) console.warn(JSON.stringify({ event: 'sales_situation_ai_timeout' }));
+              aiSpend = addSituationAiSpend(aiSpend, item.source, isSummaryError ? err.meter : TIMED_OUT_SITUATION_METER);
+              const kind = isSummaryError ? err.kind : 'ai_unavailable';
               if (kind === 'invalid_ai_response') failures.invalidAiResponse += 1;
               else failures.aiUnavailable += 1;
             } finally {
@@ -940,6 +1001,15 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
         },
       );
       await Promise.all(workers);
+      try {
+        await recordAiUsage(c.env.DB, {
+          feature: 'sales_customer_situation',
+          model: SALES_CUSTOMER_SITUATION_MODEL,
+          ...aiSpend,
+        }, meteredAt);
+      } catch (err) {
+        console.error(`sales customer situation usage record failed: ${routeErrorKind(err)}`);
+      }
 
       const actor = c.get('staff');
       const actorId = actor.id === 'env-owner' ? null : actor.id;
@@ -1197,7 +1267,8 @@ salesCustomers.post('/api/sales-customers/situations/generate', async (c) => {
         noTextWritten,
         aiAttempts,
         usage,
-        failed: failures.aiUnavailable + failures.invalidAiResponse + failures.writeFailed,
+        failed: failures.aiUnavailable + failures.invalidAiResponse + failures.writeFailed
+          + failures.budgetExceeded,
         failures,
         statusChanges,
         statusRowsTouched,

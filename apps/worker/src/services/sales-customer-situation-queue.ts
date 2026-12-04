@@ -20,8 +20,14 @@ export type SalesCustomerSituationQueueResult = {
   completed: number;
   retried: number;
   parked: number;
+  /** Released without counting an attempt because the AI budget ran out mid-run. */
+  deferred: number;
   superseded: number;
+  /** True when the budget gate stopped the run before any subject was claimed. */
+  budgetBlocked: boolean;
 };
+
+export const SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED = 'budget_exceeded';
 
 export class SalesCustomerSituationQueueProcessError extends Error {
   constructor(readonly kind: string, options?: { cause?: unknown }) {
@@ -73,6 +79,8 @@ export async function processSalesCustomerSituationQueue(
   options: {
     now?: Date;
     limit?: number;
+    /** Checked once when work is due; returning false leaves every row queued. */
+    budgetGate?: () => Promise<boolean>;
     processSubject: (subject: SalesCustomerSituationQueueSubject) => Promise<void>;
   },
 ): Promise<SalesCustomerSituationQueueResult> {
@@ -105,8 +113,13 @@ export async function processSalesCustomerSituationQueue(
     completed: 0,
     retried: 0,
     parked: 0,
+    deferred: 0,
     superseded: 0,
+    budgetBlocked: false,
   };
+  if (rows.results.length > 0 && options.budgetGate && !(await options.budgetGate())) {
+    return { ...result, budgetBlocked: true };
+  }
 
   for (const row of rows.results) {
     const claimToken = crypto.randomUUID();
@@ -145,6 +158,23 @@ export async function processSalesCustomerSituationQueue(
       if (changed(removed)) result.completed += 1;
       else result.superseded += 1;
     } catch (error) {
+      if (error instanceof SalesCustomerSituationQueueProcessError && error.kind === SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED) {
+        const deferred = await db.prepare(
+          `UPDATE sales_customer_situation_queue
+           SET last_error_kind = ?, claim_token = NULL, claimed_at = NULL
+           WHERE subject_kind = ? AND subject_id = ?
+             AND queued_at = ? AND claim_token = ?`,
+        ).bind(
+          SALES_CUSTOMER_SITUATION_BUDGET_EXCEEDED,
+          row.subject_kind,
+          row.subject_id,
+          row.queued_at,
+          claimToken,
+        ).run();
+        if (changed(deferred)) result.deferred += 1;
+        else result.superseded += 1;
+        continue;
+      }
       const released = await db.prepare(
         `UPDATE sales_customer_situation_queue
          SET attempts = attempts + 1, last_error_kind = ?, available_at = ?,

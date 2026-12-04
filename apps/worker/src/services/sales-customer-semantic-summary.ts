@@ -16,6 +16,9 @@ const MAX_CURRENT_STATE_CHARS = 500;
 const MAX_EVENT_TITLE_CHARS = 80;
 const MAX_EVENT_DETAIL_CHARS = 300;
 const MAX_GENERATION_ATTEMPTS = 2;
+const MAX_OUTPUT_TOKENS = 1400;
+// Covers the user-message wrapper and retry note around the transcript.
+const USER_PROMPT_OVERHEAD_CHARS = 200;
 // Oldest and newest status signals kept beyond the latest window.
 const SIGNAL_SAMPLE_EDGE = (SALES_CUSTOMER_SITUATION_MAX_MESSAGES - SALES_CUSTOMER_SITUATION_LATEST_MESSAGES) / 2;
 const QUALITY_GATE_REVISION = 'overview-timeline-full-history-status-v2';
@@ -82,13 +85,45 @@ export type GeneratedSalesCustomerSituation = {
   events: SalesCustomerSituationEvent[];
   usage: SalesCustomerSemanticSummaryUsage;
   attempts: number;
+  /** Attempts that reached Workers AI but returned no usage numbers. */
+  unmeteredAttempts: number;
 };
 
+export type SalesCustomerSituationContent = Omit<GeneratedSalesCustomerSituation, 'usage' | 'attempts' | 'unmeteredAttempts'>;
+
+export type SalesCustomerSituationMeter = {
+  usage: SalesCustomerSemanticSummaryUsage;
+  attempts: number;
+  unmeteredAttempts: number;
+};
+
+const EMPTY_USAGE: SalesCustomerSemanticSummaryUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
 export class SalesCustomerSemanticSummaryError extends Error {
-  constructor(readonly kind: 'ai_unavailable' | 'invalid_ai_response', options?: { cause?: unknown }) {
-    super(kind, options);
+  readonly meter: SalesCustomerSituationMeter;
+
+  constructor(
+    readonly kind: 'ai_unavailable' | 'invalid_ai_response',
+    options?: { cause?: unknown; meter?: SalesCustomerSituationMeter },
+  ) {
+    super(kind, { cause: options?.cause });
     this.name = 'SalesCustomerSemanticSummaryError';
+    this.meter = options?.meter ?? { usage: EMPTY_USAGE, attempts: 0, unmeteredAttempts: 0 };
   }
+}
+
+/**
+ * Upper-bound token estimate for attempts that returned no usage: one token
+ * per input character (Japanese measured ~0.7) and the full output allowance.
+ */
+export function estimateUnmeteredSituationUsage(
+  source: PreparedSalesCustomerSemanticSource,
+  attempts: number,
+): { promptTokens: number; completionTokens: number } {
+  return {
+    promptTokens: attempts * (source.inputCharCount + SYSTEM_PROMPT.length + USER_PROMPT_OVERHEAD_CHARS),
+    completionTokens: attempts * MAX_OUTPUT_TOKENS,
+  };
 }
 
 type AiResponse = {
@@ -303,7 +338,7 @@ function parseConcreteText(raw: unknown, maxLength: number, sensitiveTerms: read
   return japanese.length >= 2 || latin.length >= 3 ? text : null;
 }
 
-function parseAiSituation(responseValue: unknown, source: PreparedSalesCustomerSemanticSource): Omit<GeneratedSalesCustomerSituation, 'usage' | 'attempts'> | null {
+function parseAiSituation(responseValue: unknown, source: PreparedSalesCustomerSemanticSource): SalesCustomerSituationContent | null {
   let parsed = responseValue;
   if (typeof responseValue === 'string') {
     try { parsed = JSON.parse(responseValue); } catch { return null; }
@@ -353,18 +388,19 @@ function parseAiSituation(responseValue: unknown, source: PreparedSalesCustomerS
   return { currentState, recognizedStatus, resolutionConfirmed: record.resolutionConfirmed, events };
 }
 
-export function buildNoEligibleTextSituation(): Omit<GeneratedSalesCustomerSituation, 'usage' | 'attempts'> {
+export function buildNoEligibleTextSituation(): SalesCustomerSituationContent {
   return { currentState: '人同士のテキストメッセージを確認できないため、現在の状況は未判定です。', recognizedStatus: 'unreviewed', resolutionConfirmed: false, events: [] };
 }
 
-function buildUnclearEligibleTextSituation(): Omit<GeneratedSalesCustomerSituation, 'usage' | 'attempts'> {
+function buildUnclearEligibleTextSituation(): SalesCustomerSituationContent {
   return { currentState: '会話ログから具体的な状況を安全に特定できないため、元のチャットを人が確認してください。', recognizedStatus: 'unreviewed', resolutionConfirmed: false, events: [] };
 }
 
 export async function generateSalesCustomerSituation(ai: Ai | undefined, source: PreparedSalesCustomerSemanticSource, generatedAt = new Date().toISOString()): Promise<GeneratedSalesCustomerSituation> {
-  if (source.messageCount === 0) return { ...buildNoEligibleTextSituation(), usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, attempts: 0 };
+  if (source.messageCount === 0) return { ...buildNoEligibleTextSituation(), usage: EMPTY_USAGE, attempts: 0, unmeteredAttempts: 0 };
   if (!ai) throw new SalesCustomerSemanticSummaryError('ai_unavailable');
-  let usage: SalesCustomerSemanticSummaryUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  let usage: SalesCustomerSemanticSummaryUsage = EMPTY_USAGE;
+  let unmeteredAttempts = 0;
   for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS; attempt += 1) {
     try {
       const raw = await ai.run(SALES_CUSTOMER_SITUATION_MODEL, {
@@ -374,24 +410,32 @@ export async function generateSalesCustomerSituation(ai: Ai | undefined, source:
         ],
         response_format: { type: 'json_schema', json_schema: OUTPUT_SCHEMA },
         temperature: 0,
-        max_tokens: 1400,
+        max_tokens: MAX_OUTPUT_TOKENS,
       });
-      if (typeof raw === 'string') {
-        const situation = parseAiSituation(raw, source);
-        if (situation) return { ...situation, usage, attempts: attempt };
+      if (!raw || typeof raw !== 'object' || raw instanceof ReadableStream) {
+        unmeteredAttempts += 1;
+        const situation = typeof raw === 'string' ? parseAiSituation(raw, source) : null;
+        if (situation) return { ...situation, usage, attempts: attempt, unmeteredAttempts };
         continue;
       }
-      if (!raw || typeof raw !== 'object' || raw instanceof ReadableStream) continue;
       const response = raw as AiResponse;
-      usage = addUsage(usage, parseUsage(response));
+      const attemptUsage = parseUsage(response);
+      if (attemptUsage.totalTokens === 0 && attemptUsage.promptTokens === 0) unmeteredAttempts += 1;
+      usage = addUsage(usage, attemptUsage);
       const situation = parseAiSituation(response.response, source);
-      if (situation) return { ...situation, usage, attempts: attempt };
+      if (situation) return { ...situation, usage, attempts: attempt, unmeteredAttempts };
     } catch (error) {
+      unmeteredAttempts += 1;
       console.warn(JSON.stringify({ event: 'sales_situation_ai_error', attempt, errorKind: aiErrorKind(error) }));
-      if (attempt === MAX_GENERATION_ATTEMPTS) throw new SalesCustomerSemanticSummaryError('ai_unavailable', { cause: error });
+      if (attempt === MAX_GENERATION_ATTEMPTS) {
+        throw new SalesCustomerSemanticSummaryError('ai_unavailable', {
+          cause: error,
+          meter: { usage, attempts: attempt, unmeteredAttempts },
+        });
+      }
     }
   }
-  return { ...buildUnclearEligibleTextSituation(), usage, attempts: MAX_GENERATION_ATTEMPTS };
+  return { ...buildUnclearEligibleTextSituation(), usage, attempts: MAX_GENERATION_ATTEMPTS, unmeteredAttempts };
 }
 
 export function resolveAutomatedSalesStatus(current: SalesCustomerStoredStatus | null, recognized: SalesCustomerRecognizedStatus, resolutionConfirmed: boolean): SalesCustomerStoredStatus | null {

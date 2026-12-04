@@ -71,5 +71,7 @@
   "sales_customer_situation_timelines",
   "sales_customer_situation_timeline_events",
   "inquiry_cases",
-  "inquiry_analysis_queue"
+  "inquiry_analysis_queue",
+  "ai_usage_daily",
+  "ai_usage_alerts"
 ]

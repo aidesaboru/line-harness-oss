@@ -694,7 +694,8 @@ describe('chat support visibility', () => {
     expect(listCall?.sql).not.toContain("sc.status != 'resolved' AND (sc.status IN");
     expect(listCall?.sql).toContain('FROM friends');
     expect(listCall?.sql).toContain('WHERE is_following = 1');
-    expect(listCall?.sql).toContain('SELECT friend_id, MAX(created_at) AS last_message_at');
+    expect(listCall?.sql).toContain('SELECT friend_id, last_visible_message_at AS last_message_at');
+    expect(listCall?.sql).not.toMatch(/FROM messages_log\s+WHERE/);
     expect(listCall?.sql).toContain('ORDER BY d.last_message_at DESC');
   });
 
@@ -867,8 +868,33 @@ describe('chat support visibility', () => {
 
     const listCall = calls.find((call) => call.method === 'all' && call.sql.includes('FROM deduped d'));
     expect(listCall?.sql).toContain("f.display_name LIKE ? ESCAPE '\\'");
-    expect(listCall?.sql).toContain("rm.content LIKE ? ESCAPE '\\'");
+    expect(listCall?.sql).toContain("THEN SUBSTR(rm.content, 1, 200) ELSE NULL END LIKE ? ESCAPE '\\'");
     expect(listCall?.binds).toEqual(['staff-1', ...Array.from({ length: 13 }, () => '%隠れる%')]);
+  });
+
+  test('checks optional chat tables once per database when all of them exist', async () => {
+    const { db, calls } = makeChatDb({ rows, friends, visibleFriendIds: ['friend-visible'] });
+    const app = setupApp(db, 'owner');
+
+    expect((await app.request('/api/chats')).status).toBe(200);
+    expect((await app.request('/api/chats')).status).toBe(200);
+
+    expect(calls.filter((call) => call.sql.includes('FROM sqlite_master'))).toHaveLength(1);
+  });
+
+  test('re-checks optional chat tables while any of them is missing', async () => {
+    const { db, calls } = makeChatDb({
+      rows,
+      friends,
+      visibleFriendIds: ['friend-visible'],
+      missingTables: ['line_conversations'],
+    });
+    const app = setupApp(db, 'owner');
+
+    expect((await app.request('/api/chats')).status).toBe(200);
+    expect((await app.request('/api/chats')).status).toBe(200);
+
+    expect(calls.filter((call) => call.sql.includes('FROM sqlite_master'))).toHaveLength(2);
   });
 
   test('owner chat list remains unrestricted', async () => {
@@ -1936,9 +1962,6 @@ describe('chat support visibility', () => {
     expect(res.status).toBe(200);
     const listCall = calls.find((call) => call.method === 'all' && call.sql.includes('FROM deduped d'));
     expect(listCall?.binds).toEqual([
-      'acc-1',
-      'acc-1',
-      'acc-1',
       'acc-1',
       'acc-1',
       'acc-1',

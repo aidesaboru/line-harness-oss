@@ -44,6 +44,7 @@ type OverviewBatchSummary = {
   aiUnavailable: number
   invalidAiResponse: number
   writeFailed: number
+  budgetExceeded: number
   statusRowsTouched: number
 }
 
@@ -212,8 +213,24 @@ function addOverviewBatchPage(
     aiUnavailable: summary.aiUnavailable + page.failures.aiUnavailable,
     invalidAiResponse: summary.invalidAiResponse + page.failures.invalidAiResponse,
     writeFailed: summary.writeFailed + page.failures.writeFailed,
+    budgetExceeded: summary.budgetExceeded + (page.failures.budgetExceeded ?? 0),
     statusRowsTouched: summary.statusRowsTouched + page.statusRowsTouched,
   }
+}
+
+function overviewBatchCompletionMessage(summary: OverviewBatchSummary): string {
+  const count = (value: number) => value.toLocaleString('ja-JP')
+  if (summary.failed === 0) {
+    return `${count(summary.written)}件の概要とタイムラインを保存し、ステータスを${count(summary.statusRowsTouched)}件自動更新しました。`
+  }
+  const aiFailed = summary.failed - summary.budgetExceeded
+  return [
+    `${count(summary.written)}件を保存し、ステータスは${count(summary.statusRowsTouched)}件更新しました。`,
+    aiFailed > 0 ? `${count(aiFailed)}件はAI判定に失敗しました。更新対象を再確認してください。` : '',
+    summary.budgetExceeded > 0
+      ? `${count(summary.budgetExceeded)}件はAIの利用上限に達したため更新していません。明日以降にもう一度実行してください。`
+      : '',
+  ].join('')
 }
 
 function DetailContent({
@@ -444,6 +461,7 @@ export default function SalesCustomersPage() {
       aiUnavailable: 0,
       invalidAiResponse: 0,
       writeFailed: 0,
+      budgetExceeded: 0,
       statusRowsTouched: 0,
     }
     for (;;) {
@@ -499,9 +517,7 @@ export default function SalesCustomersPage() {
       const summary = await runOverviewBatch(targetAccountId, false)
       if (requestId !== overviewBatchRequestRef.current) return
       setOverviewBatchPreview(null)
-      setOverviewBatchMessage(summary.failed > 0
-        ? `${summary.written.toLocaleString('ja-JP')}件を保存し、${summary.failed.toLocaleString('ja-JP')}件はAI判定に失敗しました。ステータスは${summary.statusRowsTouched.toLocaleString('ja-JP')}件更新しました。更新対象を再確認してください。`
-        : `${summary.written.toLocaleString('ja-JP')}件の概要とタイムラインを保存し、ステータスを${summary.statusRowsTouched.toLocaleString('ja-JP')}件自動更新しました。`)
+      setOverviewBatchMessage(overviewBatchCompletionMessage(summary))
       await loadCustomers()
       if (detail) await loadDetail(detail)
     } catch {

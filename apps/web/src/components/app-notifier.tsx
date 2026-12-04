@@ -4,8 +4,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePathname } from 'next/navigation'
 import { api, type AppNotificationItem } from '@/lib/api'
 import { useAccount } from '@/contexts/account-context'
+import { useVisiblePolling } from '@/hooks/use-visible-polling'
 
-const POLL_MS = 12_000
+// 通知は作業補助なので 1 分ごとに確認する。画面に戻ったときはすぐ確認する。
+const POLL_MS = 60_000
 const TOAST_MS = 12_000
 
 function BellIcon({ className = 'h-4 w-4' }: { className?: string }) {
@@ -40,7 +42,6 @@ export default function AppNotifier() {
   const [items, setItems] = useState<AppNotificationItem[]>([])
   const cursorRef = useRef<string | null>(null)
   const seenRef = useRef<Set<string>>(new Set())
-  const timerRef = useRef<number | null>(null)
 
   const dismiss = useCallback((id: string) => {
     setItems((prev) => prev.filter((item) => item.id !== id))
@@ -80,24 +81,14 @@ export default function AppNotifier() {
     setItems([])
   }, [selectedAccountId])
 
+  const isPollingEnabled = pathname !== '/login'
+
+  // ページを移ったときと口座を切り替えたときは、次の定期確認を待たずに確認する。
   useEffect(() => {
-    if (pathname === '/login') return
-    let cancelled = false
-    const run = async () => {
-      if (!cancelled) await poll()
-    }
-    void run()
-    timerRef.current = window.setInterval(() => { void run() }, POLL_MS)
-    const onVisible = () => {
-      if (!document.hidden) void run()
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      cancelled = true
-      if (timerRef.current) window.clearInterval(timerRef.current)
-      document.removeEventListener('visibilitychange', onVisible)
-    }
+    if (pathname !== '/login') void poll()
   }, [pathname, poll])
+
+  useVisiblePolling(() => { void poll() }, POLL_MS, isPollingEnabled)
 
   if (items.length === 0) return null
 

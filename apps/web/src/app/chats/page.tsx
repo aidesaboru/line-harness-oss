@@ -27,6 +27,7 @@ import {
   type SupportChatDraftContext,
 } from '@/lib/support-chat-draft'
 import { useAccount } from '@/contexts/account-context'
+import { useVisiblePolling } from '@/hooks/use-visible-polling'
 import Header from '@/components/layout/header'
 import FlexPreviewComponent from '@/components/flex-preview'
 import FriendInfoSidebar from '@/components/chats/friend-info-sidebar'
@@ -132,7 +133,9 @@ type PendingChatAttachment = ImageUploaderValue | {
   size: number
 }
 
-const CHAT_REALTIME_POLL_MS = 5 * 1000
+// 新着の受信は一覧・開いている会話とも最大 20 秒で反映する。送信・既読などの操作は
+// その場で画面を更新するので、この間隔を待たない。
+const CHAT_REALTIME_POLL_MS = 20 * 1000
 const PDF_UPLOAD_MAX_BYTES = 25 * 1024 * 1024
 const PDF_UPLOAD_MAX_LABEL = '25MB'
 const FILE_UPLOAD_ERROR_MESSAGE = 'ファイルのアップロードに失敗しました。'
@@ -2180,33 +2183,14 @@ export default function ChatsPage() {
   }, [selectedAccountId, selectedChatId, loadChatDetail])
 
   const refreshVisibleChats = useCallback(() => {
-    if (!selectedAccountId || document.hidden || sending || markingAsRead) return
+    if (!selectedAccountId || sending || markingAsRead) return
     void loadChats({ silent: true })
     if (selectedChatId) {
       void loadChatDetail(selectedChatId, { silent: true })
     }
   }, [loadChatDetail, loadChats, markingAsRead, selectedAccountId, selectedChatId, sending])
 
-  useEffect(() => {
-    if (!selectedAccountId) return
-    const timer = window.setInterval(refreshVisibleChats, CHAT_REALTIME_POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [refreshVisibleChats, selectedAccountId])
-
-  useEffect(() => {
-    if (!selectedAccountId) return
-    const handleVisibleRefresh = () => {
-      if (!document.hidden) refreshVisibleChats()
-    }
-    window.addEventListener('focus', handleVisibleRefresh)
-    window.addEventListener('online', handleVisibleRefresh)
-    document.addEventListener('visibilitychange', handleVisibleRefresh)
-    return () => {
-      window.removeEventListener('focus', handleVisibleRefresh)
-      window.removeEventListener('online', handleVisibleRefresh)
-      document.removeEventListener('visibilitychange', handleVisibleRefresh)
-    }
-  }, [refreshVisibleChats, selectedAccountId])
+  useVisiblePolling(refreshVisibleChats, CHAT_REALTIME_POLL_MS, Boolean(selectedAccountId))
 
   // Surface deep-linked chats in the sidebar even when the current account
   // filter or status filter would exclude them — otherwise the user replies

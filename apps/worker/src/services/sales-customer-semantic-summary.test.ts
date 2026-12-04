@@ -5,6 +5,8 @@ import {
   prepareSalesCustomerSemanticSource,
   redactSalesCustomerSemanticText,
   resolveAutomatedSalesStatus,
+  SALES_CUSTOMER_SITUATION_MAX_INPUT_CHARS,
+  SALES_CUSTOMER_SITUATION_MAX_MESSAGES,
   SALES_CUSTOMER_SITUATION_MODEL,
   SalesCustomerSemanticSummaryError,
 } from './sales-customer-semantic-summary.js';
@@ -52,11 +54,23 @@ describe('sales customer situation timeline', () => {
       createdAt: `2026-09-${String((index % 28) + 1).padStart(2, '0')}T10:00:00+09:00`,
       content: `返品内容${index}${'あ'.repeat(590)}`,
     })));
-    expect(source.transcript.length).toBeLessThanOrEqual(12_000);
+    expect(source.transcript.length).toBeLessThanOrEqual(SALES_CUSTOMER_SITUATION_MAX_INPUT_CHARS);
     expect(source.messageCount).toBeLessThan(80);
     expect(source.messages.map((message) => message.createdAt)).toEqual(
       [...source.messages].map((message) => message.createdAt).sort(),
     );
+  });
+
+  test('never selects more messages than the timeline table accepts, even for short messages', () => {
+    const source = prepareSalesCustomerSemanticSource(Array.from({ length: 300 }, (_, index) => ({
+      direction: index % 2 === 0 ? 'incoming' as const : 'outgoing' as const,
+      createdAt: `2026-${String(Math.floor(index / 28) + 1).padStart(2, '0')}-${String((index % 28) + 1).padStart(2, '0')}T10:00:00+09:00`,
+      content: index % 3 === 0 ? `返金の件 ${index}` : `了解です ${index}`,
+    })));
+
+    expect(source.messageCount).toBeLessThanOrEqual(SALES_CUSTOMER_SITUATION_MAX_MESSAGES);
+    expect(source.transcript).toContain('返金の件 0');
+    expect(source.transcript).toContain('了解です 299');
   });
 
   test('keeps an old explicit exit signal even when more than 120 newer neutral messages exist', () => {
@@ -232,6 +246,25 @@ describe('sales customer situation timeline', () => {
     await expect(generateSalesCustomerSituation(undefined, source)).rejects.toEqual(
       expect.objectContaining<SalesCustomerSemanticSummaryError>({ kind: 'ai_unavailable' }),
     );
+  });
+
+  test('logs only the error name and Workers AI code when every attempt fails', async () => {
+    const source = prepareSalesCustomerSemanticSource([
+      { direction: 'incoming', createdAt: '2026-09-09', content: '秘密の苦情本文' },
+    ]);
+    const run = vi.fn().mockRejectedValue(new Error("5025: JSON Mode couldn't be met for 秘密の苦情本文"));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(generateSalesCustomerSituation({ run } as unknown as Ai, source)).rejects.toEqual(
+      expect.objectContaining<SalesCustomerSemanticSummaryError>({ kind: 'ai_unavailable' }),
+    );
+
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+      { event: 'sales_situation_ai_error', attempt: 1, errorKind: 'Error:5025' },
+      { event: 'sales_situation_ai_error', attempt: 2, errorKind: 'Error:5025' },
+    ]);
+    warn.mockRestore();
   });
 
   test('redacts output independently from known input terms', () => {

@@ -1,6 +1,7 @@
+import { postSlackMessage } from '../lib/slack-message.js';
+
 const INTERNAL_CHAT_HEALTH_STATE_KEY = 'monitor:internal-chat-feed';
 const INTERNAL_CHAT_HEALTH_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
-const SLACK_API_TIMEOUT_MS = 10_000;
 
 type InternalChatHealthState = {
   status: 'healthy' | 'failed';
@@ -72,31 +73,6 @@ async function writeHealthState(
   }
 }
 
-async function defaultSendSlackMessage(
-  token: string,
-  channelId: string,
-  text: string,
-): Promise<void> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SLACK_API_TIMEOUT_MS);
-  try {
-    const response = await fetch('https://slack.com/api/chat.postMessage', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json; charset=utf-8',
-      },
-      body: JSON.stringify({ channel: channelId, text }),
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`slack_http_${response.status}`);
-    const body = await response.json() as { ok?: boolean };
-    if (body.ok !== true) throw new Error('slack_api_error');
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 async function sendHealthNotification(
   runtime: InternalChatHealthRuntime,
   text: string,
@@ -104,7 +80,7 @@ async function sendHealthNotification(
   const token = runtime.slackBotToken?.trim();
   const channelId = runtime.slackChannelId?.trim();
   if (!token || !channelId || !runtime.stateStore) return false;
-  const sender = runtime.sendSlackMessage ?? defaultSendSlackMessage;
+  const sender = runtime.sendSlackMessage ?? postSlackMessage;
   try {
     await sender(token, channelId, text);
     return true;

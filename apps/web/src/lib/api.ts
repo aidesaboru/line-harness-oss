@@ -825,6 +825,8 @@ export type SalesCustomerOverviewBatchResult = {
     aiUnavailable: number
     invalidAiResponse: number
     writeFailed: number
+    /** Optional until every Worker deployment reports the AI budget guard. */
+    budgetExceeded?: number
   }
   statusChanges: {
     created: number

@@ -101,8 +101,9 @@
     "093_sales_customer_situation_timelines.sql",
     "094_support_primary_response_deadline.sql",
     "095_inquiry_analytics.sql",
-    "096_friend_message_activity.sql"
+    "096_friend_message_activity.sql",
+    "097_ai_usage_budget.sql"
   ],
-  "migrationCount": 102,
+  "migrationCount": 103,
   "bootstrapSeed": "bootstrap-seed.sql"
 }

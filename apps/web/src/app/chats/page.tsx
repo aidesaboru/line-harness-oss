@@ -2581,6 +2581,11 @@ export default function ChatsPage() {
               return bt - at
             })
           })
+          // 自動更新の間隔 (CHAT_REALTIME_POLL_MS) を待たず、サーバー側で付く値
+          // (引用・送信取消に使う LINE のメッセージ ID など) を取り込む。
+          if (currentChatIdRef.current === sendingChatId) {
+            void loadChatDetail(sendingChatId, { silent: true })
+          }
         }
       }
     } catch (err) {

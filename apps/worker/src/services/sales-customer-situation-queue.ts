@@ -39,6 +39,12 @@ const LEASE_MINUTES = 10;
  * cap, an input the model can never answer was re-sent to Workers AI every hour.
  */
 export const SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS = 3;
+/**
+ * Quiet period after the latest message (the enqueue triggers move
+ * `queued_at` forward on every message), so a back-and-forth exchange is
+ * analysed once when it settles instead of once per reply.
+ */
+export const SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES = 15;
 
 function errorKind(error: unknown): string {
   const raw = error instanceof SalesCustomerSituationQueueProcessError
@@ -76,6 +82,7 @@ export async function processSalesCustomerSituationQueue(
   const limit = Number.isInteger(requestedLimit)
     ? Math.min(MAX_LIMIT, Math.max(1, requestedLimit))
     : DEFAULT_LIMIT;
+  const settledBefore = toJstString(new Date(now.getTime() - SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES * 60_000));
   const rows = await db.prepare(
     `SELECT subject_kind, subject_id, line_account_id, queued_at, attempts
      FROM sales_customer_situation_queue
@@ -84,11 +91,13 @@ export async function processSalesCustomerSituationQueue(
          claimed_at IS NULL
          OR datetime(claimed_at) <= datetime(?, '-${LEASE_MINUTES} minutes')
        )
+       AND datetime(queued_at) <= datetime(?)
        AND attempts < ?
      ORDER BY datetime(available_at) ASC, queued_at ASC,
               subject_kind ASC, subject_id ASC
      LIMIT ?`,
-  ).bind(nowIso, nowIso, SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, limit).all<QueueRow>();
+  ).bind(nowIso, nowIso, settledBefore, SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS, limit)
+    .all<QueueRow>();
 
   const result: SalesCustomerSituationQueueResult = {
     scanned: rows.results.length,

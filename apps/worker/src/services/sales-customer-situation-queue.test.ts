@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import {
   processSalesCustomerSituationQueue,
+  SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES,
   SALES_CUSTOMER_SITUATION_MAX_ATTEMPTS,
   SalesCustomerSituationQueueProcessError,
 } from './sales-customer-situation-queue.js';
@@ -34,10 +35,12 @@ function queueDb(initial: QueueState[]) {
           return statement;
         },
         async all<T>() {
-          const maxAttempts = Number(binds.at(-2));
-          const limit = Number(binds.at(-1));
+          const [, , settledBefore, maxAttempts, limit] = binds;
           return {
-            results: rows.filter((row) => row.attempts < maxAttempts).slice(0, limit).map((row) => ({
+            results: rows
+              .filter((row) => row.queuedAt <= String(settledBefore) && row.attempts < Number(maxAttempts))
+              .slice(0, Number(limit))
+              .map((row) => ({
               subject_kind: row.subjectKind,
               subject_id: row.subjectId,
               line_account_id: row.lineAccountId,
@@ -102,8 +105,8 @@ const dueRow = (overrides: Partial<QueueState> = {}): QueueState => ({
   subjectKind: 'friend',
   subjectId: 'friend-1',
   lineAccountId: 'account-1',
-  queuedAt: '2026-09-11T08:50:00.000+09:00',
-  availableAt: '2026-09-11T08:51:00.000+09:00',
+  queuedAt: '2026-09-11T08:40:00.000+09:00',
+  availableAt: '2026-09-11T08:41:00.000+09:00',
   attempts: 0,
   lastErrorKind: null,
   claimToken: null,
@@ -149,6 +152,30 @@ describe('sales customer situation queue', () => {
       claimToken: null,
       claimedAt: null,
     });
+  });
+
+  test('waits until the conversation has been quiet for the debounce period', async () => {
+    const lastMessageAt = '2026-09-11T08:50:00.000+09:00';
+    const harness = queueDb([dueRow({ queuedAt: lastMessageAt, availableAt: '2026-09-11T08:51:00.000+09:00' })]);
+    const processSubject = vi.fn().mockResolvedValue(undefined);
+    const minutesAfterLastMessage = (minutes: number) => new Date(
+      new Date(lastMessageAt).getTime() + minutes * 60_000,
+    );
+
+    const early = await processSalesCustomerSituationQueue(harness.db, {
+      now: minutesAfterLastMessage(SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES - 1),
+      processSubject,
+    });
+    expect(early.scanned).toBe(0);
+    expect(processSubject).not.toHaveBeenCalled();
+
+    const settled = await processSalesCustomerSituationQueue(harness.db, {
+      now: minutesAfterLastMessage(SALES_CUSTOMER_SITUATION_DEBOUNCE_MINUTES),
+      processSubject,
+    });
+    expect(settled.completed).toBe(1);
+    expect(processSubject).toHaveBeenCalledTimes(1);
+    expect(harness.calls[0].sql).toContain('AND datetime(queued_at) <= datetime(?)');
   });
 
   test('parks a subject after the final failed attempt instead of retrying it forever', async () => {

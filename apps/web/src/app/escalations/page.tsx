@@ -23,6 +23,7 @@ import {
   supportApiErrorMessage,
 } from '@/components/support/support-meta'
 import { useAccount } from '@/contexts/account-context'
+import { useVisiblePolling } from '@/hooks/use-visible-polling'
 import { api, type SupportCaseDetail, type SupportEscalation } from '@/lib/api'
 import {
   cacheStaffSession,
@@ -32,7 +33,8 @@ import {
 
 type FilterMode = 'active' | 'answered' | 'all'
 
-const ESCALATION_REALTIME_POLL_MS = 8 * 1000
+// 二次対応の状況は 30 秒ごとに取り込む。保存などの操作はその場で再読込する。
+const ESCALATION_REALTIME_POLL_MS = 30 * 1000
 
 function isActiveEscalation(item: SupportEscalation): boolean {
   return item.status === 'pending' || item.status === 'transferred' || item.status === 'expert_check'
@@ -185,30 +187,15 @@ export default function EscalationsPage() {
   }, [loadEscalations])
 
   const refreshEscalations = useCallback(() => {
-    if (!selectedAccountId || !staffReady || document.hidden || savingId) return
+    if (!selectedAccountId || !staffReady || savingId) return
     void loadEscalations({ silent: true })
   }, [loadEscalations, savingId, selectedAccountId, staffReady])
 
-  useEffect(() => {
-    if (!selectedAccountId || !staffReady) return
-    const timer = window.setInterval(refreshEscalations, ESCALATION_REALTIME_POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [refreshEscalations, selectedAccountId, staffReady])
-
-  useEffect(() => {
-    if (!selectedAccountId || !staffReady) return
-    const handleVisibleRefresh = () => {
-      if (!document.hidden) refreshEscalations()
-    }
-    window.addEventListener('focus', handleVisibleRefresh)
-    window.addEventListener('online', handleVisibleRefresh)
-    document.addEventListener('visibilitychange', handleVisibleRefresh)
-    return () => {
-      window.removeEventListener('focus', handleVisibleRefresh)
-      window.removeEventListener('online', handleVisibleRefresh)
-      document.removeEventListener('visibilitychange', handleVisibleRefresh)
-    }
-  }, [refreshEscalations, selectedAccountId, staffReady])
+  useVisiblePolling(
+    refreshEscalations,
+    ESCALATION_REALTIME_POLL_MS,
+    Boolean(selectedAccountId) && staffReady,
+  )
 
   const counts = useMemo(() => ({
     active: items.filter(isActiveEscalation).length,

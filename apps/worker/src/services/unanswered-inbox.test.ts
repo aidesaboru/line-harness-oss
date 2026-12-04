@@ -81,8 +81,8 @@ function stubDB(canned: {
     prepare(sql: string) {
       let bound: unknown[] = [];
       const isAutoReplies = sql.includes('FROM auto_replies');
-      // 候補 friend クエリ (CANDIDATES_SQL): "FROM friends f" を含み、JOIN agg
-      const isCandidates = sql.includes('FROM friends f') && sql.includes('JOIN agg');
+      // 候補 friend クエリ (CANDIDATES_SQL): "FROM friends f" を含み、集約表を JOIN する
+      const isCandidates = sql.includes('FROM friends f') && sql.includes('JOIN friend_message_activity');
       // auto_reply outgoing クエリ: source='auto_reply' を WHERE に含む
       const isAutoReplyOutgoings =
         sql.includes("source='auto_reply'") && sql.includes('outgoing');
@@ -116,38 +116,35 @@ const staff: SupportAccessStaff = { id: 'staff-1', name: '田島', role: 'staff'
 const owner: SupportAccessStaff = { id: 'owner-1', name: 'Owner', role: 'owner' };
 
 describe('computeUnansweredInbox', () => {
-  test.each(['scheduled_manual', 'line_official'])(
-    '%s を人間返信としてすべての返信境界で扱う',
-    async (source) => {
-      const db = stubDB({
-        rows: [
-          {
-            friend_id: 'f1',
-            display_name: '山田',
-            picture_url: null,
-            line_account_id: 'a1',
-            account_name: 'L ①',
-            last_incoming: '2026-05-08T10:00:00+09:00',
-            last_manual: null,
-            last_machine: null,
-            last_incoming_type: 'text',
-            last_incoming_content: '確認をお願いします',
-          },
-        ],
-      });
+  test('すべての返信境界が friend_message_activity の最終人間返信時刻を使う', async () => {
+    const db = stubDB({
+      rows: [
+        {
+          friend_id: 'f1',
+          display_name: '山田',
+          picture_url: null,
+          line_account_id: 'a1',
+          account_name: 'L ①',
+          last_incoming: '2026-05-08T10:00:00+09:00',
+          last_manual: null,
+          last_machine: null,
+          last_incoming_type: 'text',
+          last_incoming_content: '確認をお願いします',
+        },
+      ],
+    });
 
-      await computeUnansweredInbox(db);
+    await computeUnansweredInbox(db);
 
-      const replyBoundaryQueries = db.calls.filter((call) =>
-        call.sql.includes('messages_log'),
-      );
-      expect(replyBoundaryQueries).toHaveLength(3);
-      for (const call of replyBoundaryQueries) {
-        expect(call.sql).toContain("source IN ('manual', 'scheduled_manual', 'line_official')");
-        expect(call.sql).toContain(`'${source}'`);
-      }
-    },
-  );
+    const replyBoundaryQueries = db.calls.filter((call) =>
+      call.sql.includes('friend_message_activity'),
+    );
+    expect(replyBoundaryQueries).toHaveLength(3);
+    for (const call of replyBoundaryQueries) {
+      expect(call.sql).toContain('last_human_reply_at < ');
+      expect(call.sql).not.toContain('GROUP BY friend_id');
+    }
+  });
 
   test('incoming のみ / manual 無しの friend は 1 行として返る', async () => {
     const db = stubDB({
@@ -871,7 +868,7 @@ describe('support staff visibility scope', () => {
 
     expect(result.total).toBe(1);
     expect(result.rows.map((row) => row.friendId)).toEqual(['f-visible']);
-    const candidateCall = db.calls.find((call) => call.sql.includes('FROM friends f') && call.sql.includes('JOIN agg'));
+    const candidateCall = db.calls.find((call) => call.sql.includes('FROM friends f') && call.sql.includes('JOIN friend_message_activity'));
     expect(candidateCall?.sql).toContain('sc_friend_scope.friend_id = f.id');
     expect(candidateCall?.binds).toEqual([
       'staff-1', 'staff-1', 'staff-1',
@@ -893,7 +890,7 @@ describe('support staff visibility scope', () => {
 
     expect(result.total).toBe(2);
     expect(result.rows.map((row) => row.friendId).sort()).toEqual(['f-hidden', 'f-visible']);
-    const candidateCall = db.calls.find((call) => call.sql.includes('FROM friends f') && call.sql.includes('JOIN agg'));
+    const candidateCall = db.calls.find((call) => call.sql.includes('FROM friends f') && call.sql.includes('JOIN friend_message_activity'));
     expect(candidateCall?.sql).not.toContain('sc_friend_scope');
     expect(candidateCall?.binds).toEqual([]);
   });

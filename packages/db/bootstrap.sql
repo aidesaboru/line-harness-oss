@@ -80,6 +80,32 @@ CREATE TABLE affiliates (
   created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
 );
 
+CREATE TABLE ai_usage_alerts (
+  alert_key     TEXT PRIMARY KEY CHECK (length(alert_key) BETWEEN 1 AND 64),
+  used_neurons  INTEGER NOT NULL CHECK (used_neurons >= 0),
+  limit_neurons INTEGER NOT NULL CHECK (limit_neurons >= 0),
+  created_at    TEXT NOT NULL
+);
+
+CREATE TABLE ai_usage_daily (
+  usage_date                  TEXT NOT NULL CHECK (
+                                usage_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                              ),
+  feature                     TEXT NOT NULL CHECK (length(feature) BETWEEN 1 AND 64),
+  model                       TEXT NOT NULL CHECK (length(model) BETWEEN 1 AND 128),
+  request_count               INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+  unmetered_request_count     INTEGER NOT NULL DEFAULT 0 CHECK (
+                                unmetered_request_count BETWEEN 0 AND request_count
+                              ),
+  prompt_tokens               INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+  completion_tokens           INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+  estimated_prompt_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (estimated_prompt_tokens >= 0),
+  estimated_completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (estimated_completion_tokens >= 0),
+  neurons                     INTEGER NOT NULL DEFAULT 0 CHECK (neurons >= 0),
+  updated_at                  TEXT NOT NULL,
+  PRIMARY KEY (usage_date, feature, model)
+);
+
 CREATE TABLE app_notification_inbox (
   id                TEXT PRIMARY KEY,
   notification_key  TEXT NOT NULL,
@@ -437,6 +463,18 @@ CREATE TABLE forms (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , on_submit_message_type TEXT CHECK (on_submit_message_type IN ('text', 'flex')) DEFAULT NULL, on_submit_message_content TEXT DEFAULT NULL, on_submit_webhook_url TEXT, on_submit_webhook_headers TEXT, on_submit_webhook_fail_message TEXT, og_title TEXT, og_description TEXT, og_image_url TEXT);
+
+CREATE TABLE friend_message_activity (
+  friend_id                        TEXT PRIMARY KEY,
+  last_visible_message_id          TEXT,
+  last_visible_message_at          TEXT,
+  last_visible_human_reply_at      TEXT,
+  last_visible_customer_message_id TEXT,
+  last_visible_customer_message_at TEXT,
+  last_incoming_at                 TEXT,
+  last_human_reply_at              TEXT,
+  last_machine_reply_at            TEXT
+);
 
 CREATE TABLE friend_reminder_deliveries (
   id                TEXT PRIMARY KEY,
@@ -2765,6 +2803,173 @@ BEGIN
   SELECT RAISE(ABORT, 'completed support escalation is immutable');
 END;
 
+CREATE TRIGGER track_friend_message_activity_delete
+AFTER DELETE ON messages_log
+BEGIN
+  INSERT INTO friend_message_activity (
+    friend_id,
+    last_visible_message_id,
+    last_visible_message_at,
+    last_visible_human_reply_at,
+    last_visible_customer_message_id,
+    last_visible_customer_message_at,
+    last_incoming_at,
+    last_human_reply_at,
+    last_machine_reply_at
+  )
+  SELECT
+    friend_id,
+    last_visible_message_id,
+    last_visible_message_at,
+    last_visible_human_reply_at,
+    last_visible_customer_message_id,
+    last_visible_customer_message_at,
+    last_incoming_at,
+    last_human_reply_at,
+    last_machine_reply_at
+  FROM friend_message_activity_from_log
+  WHERE friend_id = OLD.friend_id
+  ON CONFLICT(friend_id) DO UPDATE SET
+    last_visible_message_id = excluded.last_visible_message_id,
+    last_visible_message_at = excluded.last_visible_message_at,
+    last_visible_human_reply_at = excluded.last_visible_human_reply_at,
+    last_visible_customer_message_id = excluded.last_visible_customer_message_id,
+    last_visible_customer_message_at = excluded.last_visible_customer_message_at,
+    last_incoming_at = excluded.last_incoming_at,
+    last_human_reply_at = excluded.last_human_reply_at,
+    last_machine_reply_at = excluded.last_machine_reply_at;
+END;
+
+CREATE TRIGGER track_friend_message_activity_insert
+AFTER INSERT ON messages_log
+BEGIN
+  INSERT INTO friend_message_activity (
+    friend_id,
+    last_visible_message_id,
+    last_visible_message_at,
+    last_visible_human_reply_at,
+    last_visible_customer_message_id,
+    last_visible_customer_message_at,
+    last_incoming_at,
+    last_human_reply_at,
+    last_machine_reply_at
+  )
+  SELECT
+    NEW.friend_id,
+    CASE WHEN visible THEN NEW.id END,
+    CASE WHEN visible THEN NEW.created_at END,
+    CASE WHEN visible AND human_reply THEN NEW.created_at END,
+    CASE WHEN visible AND customer_message THEN NEW.id END,
+    CASE WHEN visible AND customer_message THEN NEW.created_at END,
+    CASE WHEN inbox_incoming THEN NEW.created_at END,
+    CASE WHEN human_reply THEN NEW.created_at END,
+    CASE WHEN machine_reply THEN NEW.created_at END
+  FROM (
+    SELECT
+      (NEW.delivery_type IS NULL OR NEW.delivery_type != 'test')
+        AND NEW.deleted_at IS NULL AS visible,
+      NEW.direction = 'outgoing'
+        AND NEW.source IN ('manual', 'scheduled_manual', 'line_official') AS human_reply,
+      NEW.direction = 'incoming' AND NEW.message_type != 'postback' AS customer_message,
+      NEW.direction = 'incoming'
+        AND (NEW.source IS NULL OR NEW.source != 'postback') AS inbox_incoming,
+      NEW.direction = 'outgoing'
+        AND NEW.source IN ('auto_reply', 'automation', 'automation_backfill', 'scenario', 'broadcast') AS machine_reply
+  ) AS kind
+  WHERE true
+  ON CONFLICT(friend_id) DO UPDATE SET
+    last_visible_message_id = CASE
+      WHEN excluded.last_visible_message_at IS NOT NULL AND (
+        friend_message_activity.last_visible_message_at IS NULL
+        OR excluded.last_visible_message_at > friend_message_activity.last_visible_message_at
+        OR (
+          excluded.last_visible_message_at = friend_message_activity.last_visible_message_at
+          AND excluded.last_visible_message_id > friend_message_activity.last_visible_message_id
+        )
+      ) THEN excluded.last_visible_message_id
+      ELSE friend_message_activity.last_visible_message_id
+    END,
+    last_visible_customer_message_id = CASE
+      WHEN excluded.last_visible_customer_message_at IS NOT NULL AND (
+        friend_message_activity.last_visible_customer_message_at IS NULL
+        OR excluded.last_visible_customer_message_at > friend_message_activity.last_visible_customer_message_at
+        OR (
+          excluded.last_visible_customer_message_at = friend_message_activity.last_visible_customer_message_at
+          AND excluded.last_visible_customer_message_id > friend_message_activity.last_visible_customer_message_id
+        )
+      ) THEN excluded.last_visible_customer_message_id
+      ELSE friend_message_activity.last_visible_customer_message_id
+    END,
+    last_visible_message_at = COALESCE(
+      MAX(excluded.last_visible_message_at, friend_message_activity.last_visible_message_at),
+      excluded.last_visible_message_at,
+      friend_message_activity.last_visible_message_at
+    ),
+    last_visible_human_reply_at = COALESCE(
+      MAX(excluded.last_visible_human_reply_at, friend_message_activity.last_visible_human_reply_at),
+      excluded.last_visible_human_reply_at,
+      friend_message_activity.last_visible_human_reply_at
+    ),
+    last_visible_customer_message_at = COALESCE(
+      MAX(excluded.last_visible_customer_message_at, friend_message_activity.last_visible_customer_message_at),
+      excluded.last_visible_customer_message_at,
+      friend_message_activity.last_visible_customer_message_at
+    ),
+    last_incoming_at = COALESCE(
+      MAX(excluded.last_incoming_at, friend_message_activity.last_incoming_at),
+      excluded.last_incoming_at,
+      friend_message_activity.last_incoming_at
+    ),
+    last_human_reply_at = COALESCE(
+      MAX(excluded.last_human_reply_at, friend_message_activity.last_human_reply_at),
+      excluded.last_human_reply_at,
+      friend_message_activity.last_human_reply_at
+    ),
+    last_machine_reply_at = COALESCE(
+      MAX(excluded.last_machine_reply_at, friend_message_activity.last_machine_reply_at),
+      excluded.last_machine_reply_at,
+      friend_message_activity.last_machine_reply_at
+    );
+END;
+
+CREATE TRIGGER track_friend_message_activity_update
+AFTER UPDATE OF id, friend_id, direction, message_type, source, delivery_type, deleted_at, created_at
+ON messages_log
+BEGIN
+  INSERT INTO friend_message_activity (
+    friend_id,
+    last_visible_message_id,
+    last_visible_message_at,
+    last_visible_human_reply_at,
+    last_visible_customer_message_id,
+    last_visible_customer_message_at,
+    last_incoming_at,
+    last_human_reply_at,
+    last_machine_reply_at
+  )
+  SELECT
+    friend_id,
+    last_visible_message_id,
+    last_visible_message_at,
+    last_visible_human_reply_at,
+    last_visible_customer_message_id,
+    last_visible_customer_message_at,
+    last_incoming_at,
+    last_human_reply_at,
+    last_machine_reply_at
+  FROM friend_message_activity_from_log
+  WHERE friend_id IN (OLD.friend_id, NEW.friend_id)
+  ON CONFLICT(friend_id) DO UPDATE SET
+    last_visible_message_id = excluded.last_visible_message_id,
+    last_visible_message_at = excluded.last_visible_message_at,
+    last_visible_human_reply_at = excluded.last_visible_human_reply_at,
+    last_visible_customer_message_id = excluded.last_visible_customer_message_id,
+    last_visible_customer_message_at = excluded.last_visible_customer_message_at,
+    last_incoming_at = excluded.last_incoming_at,
+    last_human_reply_at = excluded.last_human_reply_at,
+    last_machine_reply_at = excluded.last_machine_reply_at;
+END;
+
 CREATE TRIGGER trg_chat_internal_messages_conversation_insert
 AFTER INSERT ON chat_internal_messages
 BEGIN
@@ -2934,6 +3139,69 @@ BEGIN
     title = COALESCE(excluded.title, internal_conversations.title),
     updated_at = excluded.updated_at;
 END;
+
+CREATE VIEW friend_message_activity_from_log AS
+SELECT
+  f.id AS friend_id,
+  (
+    SELECT ml.id FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND (ml.delivery_type IS NULL OR ml.delivery_type != 'test')
+      AND ml.deleted_at IS NULL
+    ORDER BY ml.created_at DESC, ml.id DESC
+    LIMIT 1
+  ) AS last_visible_message_id,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND (ml.delivery_type IS NULL OR ml.delivery_type != 'test')
+      AND ml.deleted_at IS NULL
+  ) AS last_visible_message_at,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND (ml.delivery_type IS NULL OR ml.delivery_type != 'test')
+      AND ml.deleted_at IS NULL
+      AND ml.direction = 'outgoing'
+      AND ml.source IN ('manual', 'scheduled_manual', 'line_official')
+  ) AS last_visible_human_reply_at,
+  (
+    SELECT ml.id FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND (ml.delivery_type IS NULL OR ml.delivery_type != 'test')
+      AND ml.deleted_at IS NULL
+      AND ml.direction = 'incoming'
+      AND ml.message_type != 'postback'
+    ORDER BY ml.created_at DESC, ml.id DESC
+    LIMIT 1
+  ) AS last_visible_customer_message_id,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND (ml.delivery_type IS NULL OR ml.delivery_type != 'test')
+      AND ml.deleted_at IS NULL
+      AND ml.direction = 'incoming'
+      AND ml.message_type != 'postback'
+  ) AS last_visible_customer_message_at,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND ml.direction = 'incoming'
+      AND (ml.source IS NULL OR ml.source != 'postback')
+  ) AS last_incoming_at,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND ml.direction = 'outgoing'
+      AND ml.source IN ('manual', 'scheduled_manual', 'line_official')
+  ) AS last_human_reply_at,
+  (
+    SELECT MAX(ml.created_at) FROM messages_log ml
+    WHERE ml.friend_id = f.id
+      AND ml.direction = 'outgoing'
+      AND ml.source IN ('auto_reply', 'automation', 'automation_backfill', 'scenario', 'broadcast')
+  ) AS last_machine_reply_at
+FROM friends f;
 
 -- Reference-only identity used by audit tables for environment-owner actions.
 -- Keep this in sync with 072_register_environment_owner_reference.sql.

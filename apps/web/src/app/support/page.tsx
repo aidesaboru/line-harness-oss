@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Header from '@/components/layout/header'
 import { useAccount } from '@/contexts/account-context'
+import { useVisiblePolling } from '@/hooks/use-visible-polling'
 import {
   api,
   type SupportCase,
@@ -57,7 +58,8 @@ import {
 } from '@/components/support/support-ui'
 
 const SEARCH_DEBOUNCE_MS = 350
-const SUPPORT_REALTIME_POLL_MS = 8 * 1000
+// チケットの更新は 30 秒ごとに取り込む。保存・送信などの操作はその場で再読込する。
+const SUPPORT_REALTIME_POLL_MS = 30 * 1000
 const SUPPORT_CASE_PAGE_SIZE = 100
 
 async function loadAllSupportCases(
@@ -476,7 +478,7 @@ export default function SupportPage() {
   }, [search])
 
   const refreshSupportWorkspace = useCallback(() => {
-    if (!supportDataReady || !selectedAccountId || document.hidden || saving) return
+    if (!supportDataReady || !selectedAccountId || saving) return
     void (async () => {
       await loadCases()
       const currentCaseId = selectedCaseIdRef.current
@@ -487,26 +489,11 @@ export default function SupportPage() {
   }, [loadCases, loadDetail, saving, selectedAccountId, supportDataReady])
 
   // 一覧・件数・選択中チケット詳細を自動更新する。編集中の詳細だけは上書きしない。
-  useEffect(() => {
-    if (!supportDataReady || !selectedAccountId) return
-    const timer = window.setInterval(refreshSupportWorkspace, SUPPORT_REALTIME_POLL_MS)
-    return () => window.clearInterval(timer)
-  }, [refreshSupportWorkspace, selectedAccountId, supportDataReady])
-
-  useEffect(() => {
-    if (!supportDataReady || !selectedAccountId) return
-    const handleVisibleRefresh = () => {
-      if (!document.hidden) refreshSupportWorkspace()
-    }
-    window.addEventListener('focus', handleVisibleRefresh)
-    window.addEventListener('online', handleVisibleRefresh)
-    document.addEventListener('visibilitychange', handleVisibleRefresh)
-    return () => {
-      window.removeEventListener('focus', handleVisibleRefresh)
-      window.removeEventListener('online', handleVisibleRefresh)
-      document.removeEventListener('visibilitychange', handleVisibleRefresh)
-    }
-  }, [refreshSupportWorkspace, selectedAccountId, supportDataReady])
+  useVisiblePolling(
+    refreshSupportWorkspace,
+    SUPPORT_REALTIME_POLL_MS,
+    supportDataReady && Boolean(selectedAccountId),
+  )
 
   // 未保存のままタブを閉じる事故を防ぐ
   useEffect(() => {

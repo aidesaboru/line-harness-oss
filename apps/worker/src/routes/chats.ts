@@ -98,7 +98,15 @@ const OPTIONAL_CHAT_TABLE_NAMES = [
 type OptionalChatTableName = typeof OPTIONAL_CHAT_TABLE_NAMES[number];
 type OptionalChatSchema = Record<OptionalChatTableName, boolean>;
 
+// Migrations only ever add these tables, so once all of them exist the answer
+// holds for the rest of the isolate's life. A partial schema is re-checked on
+// every call so a newly applied migration is picked up without a redeploy.
+// Keyed by binding so each database (and each test double) keeps its own entry.
+const completeOptionalChatSchemas = new WeakMap<D1Database, OptionalChatSchema>();
+
 async function getOptionalChatSchema(db: D1Database): Promise<OptionalChatSchema> {
+  const cached = completeOptionalChatSchemas.get(db);
+  if (cached) return cached;
   const result = await db
     .prepare(
       `SELECT name
@@ -109,12 +117,16 @@ async function getOptionalChatSchema(db: D1Database): Promise<OptionalChatSchema
     .bind(...OPTIONAL_CHAT_TABLE_NAMES)
     .all<{ name: string }>();
   const existing = new Set(result.results.map((row) => row.name));
-  return {
+  const schema: OptionalChatSchema = {
     chat_confirmation_events: existing.has('chat_confirmation_events'),
     chat_reminder_completion_events: existing.has('chat_reminder_completion_events'),
     line_conversations: existing.has('line_conversations'),
     line_conversation_messages: existing.has('line_conversation_messages'),
   };
+  if (OPTIONAL_CHAT_TABLE_NAMES.every((name) => schema[name])) {
+    completeOptionalChatSchemas.set(db, schema);
+  }
+  return schema;
 }
 
 function chatConfirmationHistorySql(schema: OptionalChatSchema): string {
@@ -1742,14 +1754,21 @@ chats.get('/api/chats', async (c) => {
     // The third source makes follow-only users available for an operator-initiated first message.
     // Historical message/chat sources remain, so unfollowed customers and their logs do not disappear.
     //
-    // recent_msg CTE で friend_id ごとに最新の messages_log 行をひとつ取得し、本文 preview と
-    // direction (incoming/outgoing) を一覧に出す。
+    // メッセージ由来の時刻と最新メッセージの id は friend_message_activity (migration 096 の
+    // トリガーが messages_log と同時に更新する) から読む。last_visible_* はテスト配信と
+    // 取消済み (deleted_at) を除いた値で、以前 messages_log を毎回集計していたときと同じ定義。
+    // 一覧の自動更新ごとに messages_log 全体を集計せず、友だち 1 人あたり主キー参照だけで済む。
+    // fma / rm は CTE にせず直接 JOIN する (CTE だと実体化された結果を友だちごとに全走査する)。
     //
-    // パフォーマンス対策:
-    //   1. lineAccountId 指定時は scoped_friends CTE で先に対象 friend を絞ってから messages_log
-    //      を ranking する (アカ別 inbox が他アカの履歴をスキャンしないように)。
-    //   2. content は text のみ先頭 200 文字まで切り詰めて返す (flex/image など raw JSON を返すと
-    //      broadcast 後の rows で multi-MB レスポンスになる)。
+    // preview は **常に最新メッセージ** を表示する。postback (rich menu tap) も含む。
+    // preview text と displayed time を揃えるための単純化 (incoming を優先すると
+    // 「最新は postback だが preview は古い text」の time mismatch が起きるため)。
+    // 注: postback.data が opaque な JSON token だと一覧で人間には読めない値が出るが、
+    // それは admin が rich menu の postback.data を人間向け文言にすべき config 問題。
+    // (LINE 仕様: postback.displayText は admin が設定可能、それを data に揃えるのが推奨)
+    // content は text のみ先頭 200 文字まで切り詰めて返す (flex/image など raw JSON を返すと
+    // broadcast 後の rows で multi-MB レスポンスになる)。
+    const recentMessagePreviewSql = `CASE WHEN rm.message_type = 'text' THEN SUBSTR(rm.content, 1, 200) ELSE NULL END`;
     const accountFilterSql = lineAccountId
       ? `friend_id IN (SELECT id FROM friends WHERE line_account_id = ?)`
       : `1=1`;
@@ -1778,12 +1797,10 @@ chats.get('/api/chats', async (c) => {
         )`;
     let sql = `
       WITH activity AS (
-        SELECT friend_id, MAX(created_at) AS last_message_at
-        FROM messages_log
-        WHERE (delivery_type IS NULL OR delivery_type != 'test')
-          AND deleted_at IS NULL
+        SELECT friend_id, last_visible_message_at AS last_message_at
+        FROM friend_message_activity
+        WHERE last_visible_message_at IS NOT NULL
           AND ${accountFilterSql}
-        GROUP BY friend_id
         UNION ALL
         SELECT friend_id, last_message_at
         FROM chats
@@ -1798,57 +1815,6 @@ chats.get('/api/chats', async (c) => {
         SELECT friend_id, MAX(last_message_at) AS last_message_at
         FROM activity
         GROUP BY friend_id
-      ),
-      -- preview は **常に最新メッセージ** を表示する。postback (rich menu tap) も含む。
-      -- preview text と displayed time を揃えるための単純化 (incoming を優先すると
-      -- 「最新は postback だが preview は古い text」の time mismatch が起きるため)。
-      -- 注: postback.data が opaque な JSON token だと一覧で人間には読めない値が出るが、
-      -- それは admin が rich menu の postback.data を人間向け文言にすべき config 問題。
-      -- (LINE 仕様: postback.displayText は admin が設定可能、それを data に揃えるのが推奨)
-      ranked_any AS (
-        SELECT friend_id,
-          CASE WHEN message_type = 'text' THEN SUBSTR(content, 1, 200) ELSE NULL END AS content,
-          direction, message_type, created_at,
-          ROW_NUMBER() OVER (PARTITION BY friend_id ORDER BY created_at DESC) AS rn
-        FROM messages_log
-        WHERE (delivery_type IS NULL OR delivery_type != 'test')
-          AND deleted_at IS NULL
-          AND ${accountFilterSql}
-      ),
-      recent_msg AS (
-        SELECT
-          friend_id,
-          content,
-          direction,
-          message_type,
-          created_at AS preview_at
-        FROM ranked_any
-        WHERE rn = 1
-      ),
-      last_human_reply AS (
-        SELECT friend_id, MAX(created_at) AS last_human_reply_at
-        FROM messages_log
-        WHERE direction = 'outgoing'
-          AND source IN ('manual', 'scheduled_manual', 'line_official')
-          AND (delivery_type IS NULL OR delivery_type != 'test')
-          AND deleted_at IS NULL
-          AND ${accountFilterSql}
-        GROUP BY friend_id
-      ),
-      ranked_customer_message AS (
-        SELECT friend_id, id, created_at,
-          ROW_NUMBER() OVER (PARTITION BY friend_id ORDER BY created_at DESC, id DESC) AS rn
-        FROM messages_log
-        WHERE direction = 'incoming'
-          AND message_type != 'postback'
-          AND (delivery_type IS NULL OR delivery_type != 'test')
-          AND deleted_at IS NULL
-          AND ${accountFilterSql}
-      ),
-      latest_customer_message AS (
-        SELECT friend_id, id, created_at
-        FROM ranked_customer_message
-        WHERE rn = 1
       ),
       ${latestConfirmationCte},
       active_support_cases AS (
@@ -1902,15 +1868,16 @@ chats.get('/api/chats', async (c) => {
         -- last_message_at は preview メッセージの時刻に揃える (一覧 row の時刻表示と preview が
         -- 別メッセージを指す mismatch を防ぐ)。preview が無い (chats 行のみ存在) ケースは
         -- d.last_message_at にフォールバック。
-        COALESCE(rm.preview_at, c.last_message_at) AS last_message_at,
-        rm.content AS last_message_content,
+        COALESCE(rm.created_at, c.last_message_at) AS last_message_at,
+        ${recentMessagePreviewSql} AS last_message_content,
         rm.direction AS last_message_direction,
         rm.message_type AS last_message_type,
-        lhr.last_human_reply_at,
-        lcm.id AS latest_customer_message_id,
-        lcm.created_at AS latest_customer_message_at,
+        fma.last_visible_human_reply_at AS last_human_reply_at,
+        fma.last_visible_customer_message_id AS latest_customer_message_id,
+        fma.last_visible_customer_message_at AS latest_customer_message_at,
         CASE
-          WHEN lcm.id IS NOT NULL AND lc.confirmed_message_id = lcm.id THEN 1
+          WHEN fma.last_visible_customer_message_id IS NOT NULL
+            AND lc.confirmed_message_id = fma.last_visible_customer_message_id THEN 1
           ELSE 0
         END AS is_confirmed,
         lc.confirmed_message_at,
@@ -1929,16 +1896,15 @@ chats.get('/api/chats', async (c) => {
       LEFT JOIN chats c ON c.id = (
         SELECT id FROM chats WHERE friend_id = f.id ORDER BY created_at DESC LIMIT 1
       )
-      LEFT JOIN recent_msg rm ON rm.friend_id = f.id
-      LEFT JOIN last_human_reply lhr ON lhr.friend_id = f.id
-      LEFT JOIN latest_customer_message lcm ON lcm.friend_id = f.id
+      LEFT JOIN friend_message_activity fma ON fma.friend_id = f.id
+      LEFT JOIN messages_log rm ON rm.id = fma.last_visible_message_id
       LEFT JOIN latest_confirmation lc ON lc.friend_id = f.id
       LEFT JOIN active_support_cases ac ON ac.friend_id = f.id
     `;
     const confirmationBinds = confirmationHistorySql ? [staff.id] : [];
-    // CTE 内 placeholder は SQL 登場順に積む: accountFilterSql 5 箇所 + following friend source → confirmation → active cases.
+    // CTE 内 placeholder は SQL 登場順に積む: accountFilterSql 2 箇所 + following friend source → confirmation → active cases.
     const ctePrebindings: unknown[] = lineAccountId
-      ? [lineAccountId, lineAccountId, lineAccountId, lineAccountId, lineAccountId, lineAccountId, ...confirmationBinds, ...activeCaseBinds]
+      ? [lineAccountId, lineAccountId, lineAccountId, ...confirmationBinds, ...activeCaseBinds]
       : [...confirmationBinds, ...activeCaseBinds];
     const conditions: string[] = [];
     const bindings: unknown[] = [];
@@ -1972,7 +1938,7 @@ chats.get('/api/chats', async (c) => {
         OR json_extract(f.metadata, '$.contact_name') LIKE ? ESCAPE '\\'
         OR json_extract(f.metadata, '$.storeName') LIKE ? ESCAPE '\\'
         OR json_extract(f.metadata, '$.store_name') LIKE ? ESCAPE '\\'
-        OR rm.content LIKE ? ESCAPE '\\'
+        OR ${recentMessagePreviewSql} LIKE ? ESCAPE '\\'
         OR ac.title LIKE ? ESCAPE '\\'
         OR c.notes LIKE ? ESCAPE '\\'
       )`);

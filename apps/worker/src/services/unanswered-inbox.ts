@@ -7,15 +7,6 @@ import { isReplyNotRequiredIncoming } from './reply-requirement.js';
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 2000;
 
-const HUMAN_REPLY_SOURCES = [
-  'manual',
-  'scheduled_manual',
-  'line_official',
-] as const;
-const HUMAN_REPLY_SOURCES_SQL = HUMAN_REPLY_SOURCES
-  .map((source) => `'${source}'`)
-  .join(', ');
-
 function normalizePositiveInteger(value: number | undefined, fallback: number, max = Number.POSITIVE_INFINITY): number {
   if (!Number.isInteger(value) || value === undefined || value < 1) return fallback;
   return Math.min(value, max);
@@ -96,41 +87,36 @@ function consumeAutoReplyEvidence(
   return false;
 }
 
+// 友だちごとの最終受信・最終人間返信・最終自動返信は friend_message_activity
+// (migration 096 のトリガーが messages_log の書き込みと同時に更新する) から読む。
+// 人間返信の source は manual / scheduled_manual / line_official、受信は
+// postback (source) を除く。どちらも messages_log の全行 (テスト配信・取消済みを
+// 含む) が対象で、以前 messages_log を毎回集計していたときと同じ定義。
+//
 // 候補 friend のメタデータ + 集約タイムスタンプ。
 // プレビュー/タイプは別クエリで最後の人間返信以降の incoming 群から JS で決める
 // (auto_reply マッチを除いた「最新の非マッチ incoming」が triage 対象)。
 const CANDIDATES_BASE_SQL = `
-  WITH agg AS (
-    SELECT
-      friend_id,
-      MAX(CASE WHEN direction='incoming' AND (source IS NULL OR source != 'postback') THEN created_at END) AS last_incoming,
-      MAX(CASE WHEN direction='outgoing' AND source IN (${HUMAN_REPLY_SOURCES_SQL}) THEN created_at END) AS last_manual,
-      MAX(CASE WHEN direction='outgoing' AND source IN
-          ('auto_reply','automation','automation_backfill','scenario','broadcast')
-        THEN created_at END) AS last_machine
-    FROM messages_log
-    GROUP BY friend_id
-  )
   SELECT
     f.id            AS friend_id,
     f.display_name,
     f.picture_url,
     f.line_account_id,
     COALESCE(la.name, '(未分類)') AS account_name,
-    agg.last_incoming,
-    agg.last_manual,
-    agg.last_machine
+    activity.last_incoming_at      AS last_incoming,
+    activity.last_human_reply_at   AS last_manual,
+    activity.last_machine_reply_at AS last_machine
   FROM friends f
   LEFT JOIN line_accounts la ON la.id = f.line_account_id
-  JOIN agg ON agg.friend_id = f.id
+  JOIN friend_message_activity activity ON activity.friend_id = f.id
   WHERE f.is_following = 1
     AND (la.id IS NULL OR la.is_active = 1)
     AND COALESCE(
       (SELECT is_long_term FROM chats c WHERE c.friend_id = f.id ORDER BY c.created_at DESC LIMIT 1),
       0
     ) = 0
-    AND agg.last_incoming IS NOT NULL
-    AND (agg.last_manual IS NULL OR agg.last_manual < agg.last_incoming)
+    AND activity.last_incoming_at IS NOT NULL
+    AND (activity.last_human_reply_at IS NULL OR activity.last_human_reply_at < activity.last_incoming_at)
 `;
 
 function buildCandidatesQuery(
@@ -145,7 +131,7 @@ function buildCandidatesQuery(
     ? `\n    AND f.id IN (${friendIds.map(() => '?').join(', ')})`
     : '';
   return {
-    sql: `${CANDIDATES_BASE_SQL}${supportScope}${friendScope}\n  ORDER BY agg.last_incoming ASC`,
+    sql: `${CANDIDATES_BASE_SQL}${supportScope}${friendScope}\n  ORDER BY activity.last_incoming_at ASC`,
     binds: [...visibility.binds, ...(friendIds ?? [])],
   };
 }
@@ -164,25 +150,28 @@ function prepareQuery(db: D1Database, query: { sql: string; binds: unknown[] }):
   return query.binds.length > 0 ? statement.bind(...query.binds) : statement;
 }
 
+// 最後の人間返信より後に受信がある friend (未対応候補の上位集合)。
+// 表示条件 (フォロー中・長期案件・担当範囲) は候補クエリと JS 側で絞る。
+// friend_id IN (?, ...) で候補を渡すと D1 の bind 変数上限 (100) を越えるため
+// (本番事故 2026-05-08)、bind 変数ゼロのまま SQL 内で絞る。
+// CROSS JOIN は SQLite で結合順を固定する書き方で、この集合を外側のループにして
+// messages_log は (friend_id, direction, created_at) の index で該当 friend の分だけ読む
+// (外側を messages_log にされると index 全体を走査する)。
+const AWAITING_REPLY_FRIENDS_SQL = `
+  SELECT friend_id, last_human_reply_at
+  FROM friend_message_activity
+  WHERE last_incoming_at IS NOT NULL
+    AND (last_human_reply_at IS NULL OR last_human_reply_at < last_incoming_at)
+`;
+
 // 候補 friend の「最後の人間返信以降の全 incoming」(postback 除く)。
-// 当初は friend_id IN (?, ...) で candidate scope する設計だったが、
-// D1 の prepared statement bind 変数上限 (100) を IN×2 で越えて 500 が出た
-// (本番事故 2026-05-08)。代わりに last_manual を全 friend で集約する CTE に
-// して bind 変数ゼロで動かす。messages_log は (friend_id, direction, created_at)
-// の index で scan されるので、incoming サブセット取得は十分速い。
 const RECENT_INCOMINGS_SQL = `
-  WITH last_manual AS (
-    SELECT friend_id, MAX(created_at) AS lm
-    FROM messages_log
-    WHERE direction='outgoing' AND source IN (${HUMAN_REPLY_SOURCES_SQL})
-    GROUP BY friend_id
-  )
   SELECT ml.friend_id, ml.message_type, ml.content, ml.created_at
-  FROM messages_log ml
-  LEFT JOIN last_manual lm ON lm.friend_id = ml.friend_id
+  FROM (${AWAITING_REPLY_FRIENDS_SQL}) awaiting
+  CROSS JOIN messages_log ml ON ml.friend_id = awaiting.friend_id
   WHERE ml.direction='incoming'
     AND (ml.source IS NULL OR ml.source != 'postback')
-    AND (lm.lm IS NULL OR ml.created_at > lm.lm)
+    AND (awaiting.last_human_reply_at IS NULL OR ml.created_at > awaiting.last_human_reply_at)
   ORDER BY ml.friend_id, ml.created_at DESC
 `;
 
@@ -191,19 +180,13 @@ const RECENT_INCOMINGS_SQL = `
 // 記録する form-confirmation / webhook-failure push を証拠から除外する。
 // 同じく bind 変数ゼロ。JS 側で friend_id ごとに group する。
 const RECENT_AUTO_REPLY_OUTGOINGS_SQL = `
-  WITH last_manual AS (
-    SELECT friend_id, MAX(created_at) AS lm
-    FROM messages_log
-    WHERE direction='outgoing' AND source IN (${HUMAN_REPLY_SOURCES_SQL})
-    GROUP BY friend_id
-  )
   SELECT ml.friend_id, ml.created_at
-  FROM messages_log ml
-  LEFT JOIN last_manual lm ON lm.friend_id = ml.friend_id
+  FROM (${AWAITING_REPLY_FRIENDS_SQL}) awaiting
+  CROSS JOIN messages_log ml ON ml.friend_id = awaiting.friend_id
   WHERE ml.direction='outgoing'
     AND ml.source='auto_reply'
     AND ml.delivery_type='reply'
-    AND (lm.lm IS NULL OR ml.created_at > lm.lm)
+    AND (awaiting.last_human_reply_at IS NULL OR ml.created_at > awaiting.last_human_reply_at)
   ORDER BY ml.friend_id, ml.created_at ASC
 `;
 

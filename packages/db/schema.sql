@@ -213,6 +213,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_log_quoted_message_id ON messages_log (q
 -- unsent (deleted_at) messages are ignored.
 -- The remaining columns follow the unanswered inbox rules, which count every
 -- logged message.
+-- Write messages_log with INSERT, INSERT OR IGNORE or UPDATE only. The row
+-- removed by INSERT OR REPLACE does not fire the delete trigger (SQLite's
+-- recursive_triggers is off), so its timestamps would stay in this table.
 CREATE TABLE IF NOT EXISTS friend_message_activity (
   friend_id                        TEXT PRIMARY KEY,
   last_visible_message_id          TEXT,
